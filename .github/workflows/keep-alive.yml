@@ -14,10 +14,18 @@ jobs:
     steps:
       - name: Ping Supabase REST API & Log Health Status
         env:
-          SUPABASE_URL: ${{ secrets.SUPABASE_URL || 'https://gifeydqrizdhchpxyhvi.supabase.co' }}
-          SUPABASE_ANON_KEY: ${{ secrets.SUPABASE_ANON_KEY || 'sb_publishable_UCFRtyp6_HUTC7650TztpQ_bjOX4Uhi' }}
+          # No hard-coded fallback: a missing secret must fail the job, not
+          # quietly ping a project that may no longer exist (REVIEW.md — D1).
+          SUPABASE_URL: ${{ secrets.SUPABASE_URL }}
+          SUPABASE_ANON_KEY: ${{ secrets.SUPABASE_ANON_KEY }}
         run: |
           set -u
+
+          if [ -z "${SUPABASE_URL:-}" ] || [ -z "${SUPABASE_ANON_KEY:-}" ]; then
+            echo "::error title=Keep-Alive Not Configured::Add SUPABASE_URL and SUPABASE_ANON_KEY to the repository secrets."
+            echo "[STATUS] FAILED: repository secrets are missing."
+            exit 1
+          fi
           echo "=========================================================="
           echo " [KEEP-ALIVE] Supabase Scheduled Health Check"
           echo " Time: $(date -u '+%Y-%m-%d %H:%M:%S UTC')"

@@ -103,15 +103,26 @@ test('3. getSalonSettings: no identifier means no query, and slug vs UUID pick t
   assert.deepEqual(db.calls[0].filters, [['id', uuid]]);
 });
 
-test('4. DOCUMENTS D1: getSalonSettings returns null for "not found" and for "connection failed" alike', async () => {
+test('4. getSalonSettings: a wrong link is null, an unreachable database throws', async () => {
+  // Wrong link: the query ran and answered "no such row".
   useDb({ 'salons:select': { data: null, error: null } });
   assert.equal(await api.getSalonSettings('missing-slug'), null);
 
+  // Database down: the query itself failed. The page has to be able to tell
+  // these two apart, so this throws instead of returning null (REVIEW.md — D1).
   useDb({ 'salons:select': { data: null, error: { code: '500', message: 'upstream unavailable' } } });
-  assert.equal(await api.getSalonSettings('maqass'), null);
+  await assert.rejects(
+    () => api.getSalonSettings('maqass'),
+    (err) => err instanceof api.BookingError && /حدث خطأ/.test(err.message)
+  );
 
-  // The page cannot tell "this link does not exist" from "the database is
-  // down". PR0 splits these two; this test is the before-picture.
+  // A thrown client exception (offline / DNS) reaches the page as the Arabic
+  // network message, not as "this salon does not exist".
+  useDb({ 'salons:select': { throws: new TypeError('Failed to fetch') } });
+  await assert.rejects(
+    () => api.getSalonSettings('maqass'),
+    (err) => err instanceof api.BookingError && /تعذر الاتصال بالخادم/.test(err.message)
+  );
 });
 
 // -----------------------------------------------------------------------------
@@ -138,7 +149,7 @@ test('5. getBookedSlots asks the RPC for salon + date and filters by barber in m
   assert.equal(db.calls.length, 2, 'a missing date must not reach the database');
 });
 
-test('6. DOCUMENTS B1: getBookedSlots throws on a returned error but silently returns demo bookings on a thrown one', async () => {
+test('6. getBookedSlots throws on a returned error and on a thrown one — never demo bookings', async () => {
   useDb({ 'rpc:get_booked_slots': { data: null, error: { code: '42501', message: 'permission denied' } } });
   await assert.rejects(
     () => api.getBookedSlots('2026-12-07', 'salon-1'),
@@ -149,12 +160,15 @@ test('6. DOCUMENTS B1: getBookedSlots throws on a returned error but silently re
     }
   );
 
-  // A thrown client exception (offline, DNS, CDN) does not throw: it returns
-  // the demo store's bookings for today. That is the bug PR2 removes.
-  useDb({ 'rpc:get_booked_slots': { throws: new TypeError('Failed to fetch') } });
-  const fallback = await api.getBookedSlots(getEgyptLocalDate(), 'salon-1');
-  assert.equal(fallback.length, 3, 'demo store has three appointments today');
-  assert.ok(fallback.every((slot) => slot.client_name === undefined), 'demo fallback carries no client PII');
+  // Offline / DNS / CDN failure used to return the demo store's three bookings
+  // for today. It now throws, so the wizard shows an error instead of quietly
+  // displaying a day that belongs to nobody (REVIEW.md — B1).
+  const db = useDb({ 'rpc:get_booked_slots': { throws: new TypeError('Failed to fetch') } });
+  await assert.rejects(
+    () => api.getBookedSlots(getEgyptLocalDate(), 'salon-1'),
+    (err) => err instanceof api.BookingError && /تعذر الاتصال بالخادم/.test(err.message)
+  );
+  assert.equal(db.calls.length, 1, 'one RPC attempt, and no demo fallback');
 });
 
 // -----------------------------------------------------------------------------
@@ -250,7 +264,7 @@ test('10. createAppointment turns a 23P01 insert error into DOUBLE_BOOKING and k
 // 11. Reads that fall back to demo data
 // -----------------------------------------------------------------------------
 
-test('11. DOCUMENTS B1: today/services/blacklist reads fall back to demo rows when the query throws', async () => {
+test('11. today/services/blacklist reads throw on failure instead of returning demo rows', async () => {
   const offline = new TypeError('Failed to fetch');
   useDb({
     'appointments:select': { throws: offline },
@@ -258,24 +272,21 @@ test('11. DOCUMENTS B1: today/services/blacklist reads fall back to demo rows wh
     'blacklist:select': { throws: offline }
   });
 
-  const appointments = await api.getTodayAppointments(getEgyptLocalDate(), 'salon-1');
-  assert.equal(appointments.length, 3);
-  assert.ok(appointments.every((a) => a.id.startsWith('app-demo-')));
+  const isNetworkError = (err) => err instanceof api.BookingError && /تعذر الاتصال بالخادم/.test(err.message);
+  await assert.rejects(() => api.getTodayAppointments(getEgyptLocalDate(), 'salon-1'), isNetworkError);
+  await assert.rejects(() => api.getAllServices('salon-1'), isNetworkError);
+  await assert.rejects(() => api.getBlacklist('salon-1'), isNetworkError);
 
-  const services = await api.getAllServices('salon-1');
-  assert.equal(services.length, 5);
-  assert.ok(services.every((s) => s.id.startsWith('srv-')));
-
-  const blacklist = await api.getBlacklist('salon-1');
-  assert.equal(blacklist.length, 1);
-  assert.equal(blacklist[0].id, 'bl-1');
-
-  // A returned PostgREST error is surfaced instead of being swallowed.
-  useDb({ 'appointments:select': { data: null, error: { message: 'boom' } } });
-  await assert.rejects(
-    () => api.getTodayAppointments(getEgyptLocalDate(), 'salon-1'),
-    (err) => err instanceof api.BookingError
-  );
+  // A returned PostgREST error is surfaced too, not swallowed.
+  useDb({
+    'appointments:select': { data: null, error: { message: 'boom' } },
+    'services:select': { data: null, error: { message: 'boom' } },
+    'blacklist:select': { data: null, error: { message: 'boom' } }
+  });
+  const isBookingError = (err) => err instanceof api.BookingError;
+  await assert.rejects(() => api.getTodayAppointments(getEgyptLocalDate(), 'salon-1'), isBookingError);
+  await assert.rejects(() => api.getAllServices('salon-1'), isBookingError);
+  await assert.rejects(() => api.getBlacklist('salon-1'), isBookingError);
 });
 
 test('12. getTodayAppointments filters by date, salon and barber, and orders by start time', async () => {
@@ -397,6 +408,47 @@ test('15. addWalkInAppointment refuses a suspended salon before reading services
   );
   assert.equal(db.callsFor('services', 'select').length, 0);
   assert.equal(db.callsFor('appointments', 'insert').length, 0);
+});
+
+test('16. a configured deployment refuses demo mode and clears a leftover preview flag', async () => {
+  localStorage.setItem('MAQASS_DEMO_MODE', 'true');
+  assert.equal(api.isDemoMode(), false, 'a real project is configured, so demo mode must be off');
+  assert.equal(localStorage.getItem('MAQASS_DEMO_MODE'), null, 'the stale preview flag is cleared');
+
+  // And the read goes to the database instead of the demo store.
+  const db = useDb({ 'services:select': { data: [{ id: 'real-1', name: 'قص شعر', duration_minutes: 30, price: 70, is_active: true }] } });
+  const services = await api.getAllServices('salon-1');
+  assert.deepEqual(services.map((s) => s.id), ['real-1']);
+  assert.equal(db.callsFor('services', 'select').length, 1);
+});
+
+test('17. the reported bug: a configured site with a stale preview flag cannot show a demo salon for a wrong link', async () => {
+  // This is exactly what the live site did with ?s=nonexistent-test: the browser
+  // still had MAQASS_DEMO_MODE=true from an earlier preview, so a typo'd link
+  // rendered a complete, bookable demo salon.
+  localStorage.setItem('MAQASS_DEMO_MODE', 'true');
+  const db = useDb({ 'salons:select': { data: null, error: null } });
+
+  const salon = await api.getSalonSettings('nonexistent-test');
+  assert.equal(salon, null, 'a link that does not exist must never resolve to a salon');
+  assert.equal(db.callsFor('salons', 'select').length, 1, 'the real query actually ran');
+});
+
+test('18. addWalkInAppointment throws when the service lookup fails instead of inventing a demo service', async () => {
+  const db = useDb({ 'services:select': { throws: new TypeError('Failed to fetch') } });
+
+  await assert.rejects(
+    () => api.addWalkInAppointment('srv-1', false, 'salon-1', 'b1'),
+    (err) => err instanceof api.BookingError && /تعذر الاتصال بالخادم/.test(err.message)
+  );
+  assert.equal(db.callsFor('appointments', 'insert').length, 0, 'nothing is written when the service could not be read');
+
+  // A service that does not exist gets the explicit message, not a demo one.
+  useDb({ 'services:select': { data: null, error: { code: 'PGRST116', message: 'no rows returned' } } });
+  await assert.rejects(
+    () => api.addWalkInAppointment('missing-service', false, 'salon-1', 'b1'),
+    (err) => err instanceof api.BookingError && err.code === 'SERVICE_NOT_FOUND'
+  );
 });
 
 test.after(() => {
