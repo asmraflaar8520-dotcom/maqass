@@ -324,9 +324,19 @@ async function loadSalonProfile() {
       subscribeToSalonRealtime(settings.id);
     }
   } catch (err) {
+    // The salon may well exist; the database did not answer. That is not the
+    // same fact as "this link is wrong", so it gets its own message and never
+    // demo data (REVIEW.md — D1 / B1).
     console.warn('Could not load salon settings:', err);
-    if (!hasCached && DOM.salonStatus) {
-      DOM.salonStatus.textContent = 'تعذر الاتصال بالخادم ⚠️';
+    if (DOM.salonStatus) {
+      DOM.salonStatus.textContent = 'تعذر الاتصال بالخادم ⚠️ تحقق من الإنترنت وحاول مرة أخرى';
+      DOM.salonStatus.style.color = 'var(--status-cancelled)';
+    }
+    if (!hasCached) {
+      if (DOM.bookingContainer) DOM.bookingContainer.style.display = 'none';
+      showToast('تعذر الاتصال بالخادم. بيانات الصالون مش محمّلة، يرجى المحاولة مرة أخرى.', 'error', 6000);
+    } else {
+      showToast('تعذر تحديث بيانات الصالون. البيانات المعروضة قد تكون قديمة.', 'error', 6000);
     }
   } finally {
     if (DOM.servicesLoading) {

@@ -86,10 +86,21 @@ export function translateDatabaseError(err) {
  * Determines if application should run in Demo Mode (when Supabase is not configured yet)
  */
 export function isDemoMode() {
-  if (localStorage.getItem('MAQASS_DEMO_MODE') === 'true') return true;
   const isDefaultUrl = !CONFIG.SUPABASE_URL || CONFIG.SUPABASE_URL.includes('YOUR_PROJECT_ID');
   const isDefaultKey = !CONFIG.SUPABASE_ANON_KEY || CONFIG.SUPABASE_ANON_KEY.includes('YOUR_SUPABASE_ANON_KEY');
-  return isDefaultUrl || isDefaultKey;
+
+  // A real project is configured, so demo data must never stand in for it.
+  // A "preview" flag left in this browser from before the project was set up
+  // would otherwise render the demo salon for any URL, and would let the
+  // dashboard login accept any credentials. Clear it and refuse demo mode.
+  if (!isDefaultUrl && !isDefaultKey) {
+    if (localStorage.getItem('MAQASS_DEMO_MODE') === 'true') {
+      localStorage.removeItem('MAQASS_DEMO_MODE');
+    }
+    return false;
+  }
+
+  return true;
 }
 
 // =============================================================================
@@ -217,14 +228,15 @@ export async function getSalonSettings(identifier = null) {
 
     const { data, error } = await q.maybeSingle();
 
-    if (!error && data) {
-      return data;
-    }
+    // "This link is wrong" and "the database did not answer" are two different
+    // facts, and the page has to show them differently: null for the first,
+    // a thrown BookingError for the second (REVIEW.md — D1).
+    if (error) throw error;
 
-    return null;
+    return data || null;
   } catch (err) {
     console.warn('getSalonSettings error:', err);
-    return null;
+    throw new BookingError(translateDatabaseError(err), err?.code);
   }
 }
 
@@ -381,10 +393,9 @@ export async function getBookedSlots(date, salonId = null, barberId = null) {
     return slots;
   } catch (err) {
     if (err instanceof BookingError) throw err;
-    const store = getDemoStore();
-    return store.appointments
-      .filter(a => a.appointment_date === date && !['cancelled', 'no_show'].includes(a.status))
-      .map(a => ({ id: a.id, start_time: a.start_time, end_time: a.end_time, status: a.status }));
+    // No demo rows on failure: an unreachable database must not look like a day
+    // that already has other people's bookings in it (REVIEW.md — B1).
+    throw new BookingError(translateDatabaseError(err), err?.code);
   }
 }
 
@@ -1185,8 +1196,7 @@ export async function getTodayAppointments(date, salonId = null, barberId = null
     return data || [];
   } catch (err) {
     if (err instanceof BookingError) throw err;
-    const store = getDemoStore();
-    return store.appointments.filter(a => a.appointment_date === date);
+    throw new BookingError(translateDatabaseError(err), err?.code);
   }
 }
 
@@ -1339,14 +1349,25 @@ export async function addWalkInAppointment(serviceId, force = false, salonId = n
     service = getDemoStore().services.find(s => s.id === serviceId);
   } else {
     try {
-      const { data: sData } = await getDb()
+      const { data: sData, error: serviceError } = await getDb()
         .from('services')
         .select('id, name, duration_minutes, price')
         .eq('id', serviceId)
         .single();
+
+      if (serviceError) {
+        if (serviceError.code === 'PGRST116') {
+          throw new BookingError('الخدمة المطلوبة غير موجودة', 'SERVICE_NOT_FOUND');
+        }
+        throw serviceError;
+      }
+
       service = sData;
-    } catch {
-      service = getDemoStore().services.find(s => s.id === serviceId);
+    } catch (err) {
+      if (err instanceof BookingError) throw err;
+      // No demo service on failure: a walk-in must not be recorded against a
+      // service that was never actually read (REVIEW.md — B1).
+      throw new BookingError(translateDatabaseError(err), err?.code);
     }
   }
 
@@ -1560,7 +1581,8 @@ export async function getAllServices(salonId = null) {
     if (error) throw error;
     return data || [];
   } catch (err) {
-    return getDemoStore().services;
+    if (err instanceof BookingError) throw err;
+    throw new BookingError(translateDatabaseError(err), err?.code);
   }
 }
 
@@ -1702,7 +1724,8 @@ export async function getBlacklist(salonId = null) {
     if (error) throw error;
     return data || [];
   } catch (err) {
-    return getDemoStore().blacklist;
+    if (err instanceof BookingError) throw err;
+    throw new BookingError(translateDatabaseError(err), err?.code);
   }
 }
 
