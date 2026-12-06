@@ -350,11 +350,13 @@ test('13. updateAppointmentStatus writes the status by id, and a no-show bumps t
 // -----------------------------------------------------------------------------
 
 test('14. addWalkInAppointment warns instead of writing when the next client starts inside the service duration', async (t) => {
+  // Freeze the clock at 21:40 Cairo: the flow reads "now" itself, so a real
+  // clock makes this test fail in the last hour of the Cairo day.
+  const fixedNow = Date.parse('2026-12-06T19:40:00Z'); // 21:40 Africa/Cairo
+  t.mock.timers.enable({ apis: ['Date'], now: fixedNow });
+
   const now = getEgyptLocalTimeMinutes();
-  if (now + 45 > 1439) {
-    t.skip('too close to midnight in Cairo to place an upcoming booking deterministically');
-    return;
-  }
+  assert.equal(now, 21 * 60 + 40, 'the frozen clock must read 21:40 Cairo');
   const nextStart = now + 10;
 
   const db = useDb({
