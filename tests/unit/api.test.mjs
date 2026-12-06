@@ -350,11 +350,13 @@ test('13. updateAppointmentStatus writes the status by id, and a no-show bumps t
 // -----------------------------------------------------------------------------
 
 test('14. addWalkInAppointment warns instead of writing when the next client starts inside the service duration', async (t) => {
+  // Freeze the clock at 21:40 Cairo: the flow reads "now" itself, so a real
+  // clock makes this test fail in the last hour of the Cairo day.
+  const fixedNow = Date.parse('2026-12-06T19:40:00Z'); // 21:40 Africa/Cairo
+  t.mock.timers.enable({ apis: ['Date'], now: fixedNow });
+
   const now = getEgyptLocalTimeMinutes();
-  if (now + 45 > 1439) {
-    t.skip('too close to midnight in Cairo to place an upcoming booking deterministically');
-    return;
-  }
+  assert.equal(now, 21 * 60 + 40, 'the frozen clock must read 21:40 Cairo');
   const nextStart = now + 10;
 
   const db = useDb({
@@ -453,4 +455,56 @@ test('18. addWalkInAppointment throws when the service lookup fails instead of i
 
 test.after(() => {
   resetBrowserGlobals();
+});
+
+// -----------------------------------------------------------------------------
+// 19-20. saveSalonSettings guards working hours (docs/REVIEW.md — L4)
+// -----------------------------------------------------------------------------
+
+test('19. saveSalonSettings refuses a day with equal open and close times and writes nothing', async () => {
+  const db = useDb({ 'salons:select': { data: { is_suspended: false } } });
+
+  await assert.rejects(
+    () => api.saveSalonSettings(
+      {
+        salon_name: 'صالون مِقَصْ',
+        phone: '01012345678',
+        working_hours: {
+          '0': { day_ar: 'السبت', open: '11:00', close: '11:00', is_off: false }
+        }
+      },
+      'salon-1'
+    ),
+    (err) => err instanceof api.BookingError
+      && err.code === 'INVALID_WORKING_HOURS'
+      && /متساويين/.test(err.message)
+  );
+
+  assert.equal(db.calls.length, 0, 'invalid hours must be refused before any database call');
+  assert.equal(db.callsFor('salons', 'update').length, 0, 'nothing may be written');
+});
+
+test('20. saveSalonSettings still saves valid hours, including an off day with empty times', async () => {
+  const db = useDb({
+    'salons:select': { data: { is_suspended: false } },
+    'salons:update': { data: null, error: null }
+  });
+
+  const saved = await api.saveSalonSettings(
+    {
+      salon_name: 'صالون مِقَصْ',
+      phone: '01012345678',
+      working_hours: {
+        '0': { day_ar: 'السبت', open: '11:00', close: '23:00', is_off: false },
+        '1': { day_ar: 'الأحد', open: '', close: '', is_off: true }
+      }
+    },
+    'salon-1'
+  );
+
+  assert.equal(saved, true);
+  const updates = db.callsFor('salons', 'update');
+  assert.equal(updates.length, 1);
+  assert.equal(updates[0].payload.working_hours['0'].close, '23:00');
+  assert.equal(updates[0].payload.working_hours['1'].is_off, true);
 });

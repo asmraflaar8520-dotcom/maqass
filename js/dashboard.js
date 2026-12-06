@@ -35,7 +35,8 @@ import {
   getEgyptLocalDate,
   generateWhatsAppLink,
   showToast,
-  escapeHtml
+  escapeHtml,
+  validateWorkingHours
 } from './utils.js';
 
 // Application State
@@ -1410,6 +1411,14 @@ function setupModalEventListeners() {
         is_off: dayOffs[idx].checked
       };
     });
+
+    // Reject a day with a missing or identical open/close time before it is
+    // saved, instead of turning it into a 25-hour day (REVIEW.md — L4).
+    const hoursCheck = validateWorkingHours(newWorkingHours);
+    if (!hoursCheck.ok) {
+      showToast(hoursCheck.message, 'error', 5000);
+      return;
+    }
 
     const updatedSettings = {
       salon_name: DOM.settingSalonName.value.trim(),

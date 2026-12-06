@@ -6,7 +6,8 @@ import {
   normalizePhoneForWhatsApp,
   getEgyptLocalTimeMinutes,
   calculateAvailableSlots,
-  generateWhatsAppLink
+  generateWhatsAppLink,
+  forgetCachedSalon
 } from '../../js/utils.js';
 
 describe('1. escapeHtml XSS Prevention', () => {
@@ -252,5 +253,54 @@ describe('6. generateWhatsAppLink Message Templates', () => {
     const decoded = decodeURIComponent(link.split('?text=')[1]);
     assert.ok(decoded.includes('يا هلا يا كريم'));
     assert.ok(decoded.includes('تحديد لحية'));
+  });
+});
+
+describe('7. forgetCachedSalon Drops A Stale Salon Cache', () => {
+  const makeStorage = (entries) => {
+    const map = new Map(Object.entries(entries));
+    return {
+      getItem: (key) => (map.has(key) ? map.get(key) : null),
+      setItem: (key, value) => map.set(key, String(value)),
+      removeItem: (key) => map.delete(key),
+      has: (key) => map.has(key)
+    };
+  };
+
+  it('removes the cached salon and its cached services', () => {
+    const storage = makeStorage({
+      'maqass_cached_salon_nonexistent': JSON.stringify({ id: 'salon-1', salon_name: 'صالون مِقَصْ للحاقة' }),
+      'maqass_cached_services_salon-1': JSON.stringify([{ id: 's1' }]),
+      'maqass_cached_salon_other': JSON.stringify({ id: 'salon-2' })
+    });
+
+    assert.equal(forgetCachedSalon(storage, 'nonexistent'), true);
+    assert.equal(storage.has('maqass_cached_salon_nonexistent'), false);
+    assert.equal(storage.has('maqass_cached_services_salon-1'), false);
+    assert.equal(storage.has('maqass_cached_salon_other'), true, 'other salons must be untouched');
+  });
+
+  it('returns false when nothing was cached for that slug', () => {
+    const storage = makeStorage({});
+    assert.equal(forgetCachedSalon(storage, 'missing'), false);
+  });
+
+  it('still removes an unreadable cache entry', () => {
+    const storage = makeStorage({ 'maqass_cached_salon_broken': '{not json' });
+    assert.equal(forgetCachedSalon(storage, 'broken'), true);
+    assert.equal(storage.has('maqass_cached_salon_broken'), false);
+  });
+
+  it('survives a storage that throws (private mode)', () => {
+    const storage = {
+      getItem: () => { throw new Error('denied'); },
+      removeItem: () => { throw new Error('denied'); }
+    };
+    assert.equal(forgetCachedSalon(storage, 'any'), false);
+  });
+
+  it('ignores a missing slug or storage', () => {
+    assert.equal(forgetCachedSalon(makeStorage({}), ''), false);
+    assert.equal(forgetCachedSalon(null, 'slug'), false);
   });
 });
