@@ -15,6 +15,7 @@ import {
   incrementSalonViews
 } from './api.js';
 import { 
+  forgetCachedSalon,
   calculateAvailableSlots, 
   generateWhatsAppLink, 
   formatDateArabic, 
@@ -265,7 +266,14 @@ async function loadSalonProfile() {
     const settings = await getSalonSettings(state.salonSlug);
 
     if (!settings) {
-      // Salon not found by that slug: show not found screen
+      // Salon not found by that slug: show not found screen.
+      // Also drop any cached copy for this slug and reset the header, so a
+      // browser that once visited a bad link (or the old demo salon) does not
+      // keep showing a salon name and a view count that belong to nobody.
+      forgetCachedSalon(localStorage, state.salonSlug);
+      if (DOM.salonName) DOM.salonName.textContent = `${CONFIG.APP_NAME} للحلاقة`;
+      if (DOM.viewsCount) DOM.viewsCount.textContent = '0';
+      document.title = `${CONFIG.APP_NAME} | حجز موعد`;
       if (DOM.salonStatus) DOM.salonStatus.textContent = 'الرابط غير صحيح أو منتهي ⚠️';
       if (DOM.salonNotFound) DOM.salonNotFound.style.display = 'block';
       if (DOM.bookingContainer) DOM.bookingContainer.style.display = 'none';

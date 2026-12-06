@@ -160,6 +160,84 @@ export function normalizePhoneForWhatsApp(phone) {
 }
 
 /**
+ * True when the value is a real 24-hour "HH:mm" string ("24:00" and "" are not).
+ * @param {*} value
+ * @returns {boolean}
+ */
+function isValidTimeString(value) {
+  if (typeof value !== 'string') return false;
+  const match = /^(\d{1,2}):(\d{2})$/.exec(value.trim());
+  if (!match) return false;
+  const hours = Number(match[1]);
+  const minutes = Number(match[2]);
+  return hours >= 0 && hours <= 23 && minutes >= 0 && minutes <= 59;
+}
+
+/**
+ * Validates a working-hours map before it is saved or used to build slots.
+ * A day with a missing time, or with opening equal to closing, is not a valid
+ * working day: it used to be read as a 25-hour day (REVIEW.md — L4).
+ * @param {Object} workingHours - { '0': { day_ar, open, close, is_off }, ... }
+ * @returns {{ ok: boolean, message: string }}
+ */
+export function validateWorkingHours(workingHours = {}) {
+  for (const [key, day] of Object.entries(workingHours || {})) {
+    if (!day || day.is_off) continue;
+    const label = day.day_ar || key;
+
+    if (!isValidTimeString(day.open) || !isValidTimeString(day.close)) {
+      return { ok: false, message: `يوم ${label}: وقت الفتح أو الإغلاق غير مكتمل.` };
+    }
+
+    const open = timeToMinutes(day.open);
+    const close = timeToMinutes(day.close);
+
+    if (open === close) {
+      return { ok: false, message: `يوم ${label}: وقت الفتح والإغلاق متساويين، حدد وقت إغلاق مختلف.` };
+    }
+
+    const span = close > open ? close - open : (close + 1440) - open;
+    if (span <= 0 || span > 1440) {
+      return { ok: false, message: `يوم ${label}: مدة العمل غير صحيحة، لازم تكون أقل من ٢٤ ساعة.` };
+    }
+  }
+
+  return { ok: true, message: '' };
+}
+
+/**
+ * Drops the cached copy of a salon (and its services) for one slug.
+ * Used when the network answers "no such salon", so a browser that once
+ * visited a bad link cannot keep showing that salon's name (REVIEW.md — D1).
+ * @param {Storage} storage - localStorage (or any object with get/set/removeItem)
+ * @param {string} slug
+ * @returns {boolean} true when something was removed
+ */
+export function forgetCachedSalon(storage, slug) {
+  if (!storage || !slug) return false;
+  const key = `maqass_cached_salon_${slug}`;
+
+  try {
+    const raw = storage.getItem(key);
+    if (raw === null || raw === undefined) return false;
+
+    try {
+      const parsed = JSON.parse(raw);
+      if (parsed && parsed.id) {
+        storage.removeItem(`maqass_cached_services_${parsed.id}`);
+      }
+    } catch {
+      // Unreadable cache entry: still remove it.
+    }
+
+    storage.removeItem(key);
+    return true;
+  } catch {
+    return false;
+  }
+}
+
+/**
  * TIME-SLOT CALCULATOR (Multi-Barber Capacity Aware)
  * Generates available appointment slots by subtracting active bookings from working hours.
  * Supports multiple chairs/barbers: a slot is available if at least 1 barber is free.
@@ -184,14 +262,23 @@ export function calculateAvailableSlots(
     return [];
   }
 
+  // A day with no opening or closing time is not a working day: it used to be
+  // read as a day that opens at 00:00 (REVIEW.md — L4).
+  if (!isValidTimeString(workingDaySchedule.open) || !isValidTimeString(workingDaySchedule.close)) {
+    return [];
+  }
+
   const openMinutes = timeToMinutes(workingDaySchedule.open);
   let closeMinutes = timeToMinutes(workingDaySchedule.close);
 
   // Handle midnight crossing (e.g. opens 11:00 AM / 660 mins, closes 01:00 AM / 60 + 1440 = 1500 mins)
-  if (closeMinutes <= openMinutes) {
+  if (closeMinutes < openMinutes) {
     closeMinutes += 1440;
   }
 
+  // Opening equal to closing is not a 25-hour day, it is a day with no hours:
+  // the old `<=` here added 24 hours and produced slots from 11:00 to 11:00
+  // (REVIEW.md — L4).
   if (closeMinutes <= openMinutes) {
     return [];
   }
@@ -231,8 +318,11 @@ export function calculateAvailableSlots(
       continue;
     }
 
-    // Skip slots that cross midnight boundary (would break end_time > start_time in DB)
-    if (slotStart < 1440 && slotEnd > 1440) {
+    // A slot that ends exactly at midnight would be stored as end_time '00:00',
+    // which is earlier than start_time and gets rejected by the database CHECK
+    // (REVIEW.md — B4). Slots that START after midnight are fine: they are moved
+    // to the next calendar day below.
+    if (slotStart < 1440 && slotEnd >= 1440) {
       continue;
     }
 

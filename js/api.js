@@ -11,7 +11,8 @@ import {
   minutesToTime, 
   formatTime12H,
   getEgyptLocalDate, 
-  getEgyptLocalTimeMinutes 
+  getEgyptLocalTimeMinutes,
+  validateWorkingHours
 } from './utils.js';
 
 /**
@@ -1500,6 +1501,13 @@ export async function addWalkInAppointment(serviceId, force = false, salonId = n
  */
 export async function saveSalonSettings(settings, salonId = null) {
   const targetSalonId = salonId || localStorage.getItem(CONFIG.STORAGE_KEYS.CURRENT_SALON_ID);
+
+  // Refuse unreadable or 25-hour opening hours at the boundary too, so no
+  // caller can store a day the slot engine cannot read (REVIEW.md — L4).
+  const hoursCheck = validateWorkingHours(settings?.working_hours);
+  if (!hoursCheck.ok) {
+    throw new BookingError(hoursCheck.message, 'INVALID_WORKING_HOURS');
+  }
 
   if (isDemoMode()) {
     const store = getDemoStore();
