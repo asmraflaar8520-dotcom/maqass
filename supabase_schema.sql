@@ -352,18 +352,29 @@ CREATE POLICY "Owner can delete appointments"
   );
 
 -- Secure privacy-preserving RPC: Public can calculate occupied slots WITHOUT ever reading client names or phones
+-- A NULL salon id raises instead of returning every salon's rows (REVIEW.md — B2).
+-- migrations/001_rpc_scope.sql applies the same change to an existing project.
 CREATE OR REPLACE FUNCTION public.get_booked_slots(p_salon_id UUID, p_date DATE)
 RETURNS TABLE (start_time TIME, end_time TIME, barber_id UUID, status TEXT)
-LANGUAGE sql
+LANGUAGE plpgsql
 STABLE
 SECURITY DEFINER
 SET search_path = public
 AS $$
-  SELECT start_time, end_time, barber_id, status
-  FROM appointments
-  WHERE (p_salon_id IS NULL OR salon_id = p_salon_id)
-    AND appointment_date = p_date
-    AND status NOT IN ('cancelled', 'no_show');
+BEGIN
+  IF p_salon_id IS NULL THEN
+    RAISE EXCEPTION 'p_salon_id is required'
+      USING ERRCODE = '22023',
+            HINT = 'Pass the salon UUID. A NULL salon id used to return every salon''s bookings.';
+  END IF;
+
+  RETURN QUERY
+    SELECT a.start_time, a.end_time, a.barber_id, a.status
+    FROM appointments a
+    WHERE a.salon_id = p_salon_id
+      AND a.appointment_date = p_date
+      AND a.status NOT IN ('cancelled', 'no_show');
+END;
 $$;
 
 GRANT EXECUTE ON FUNCTION public.get_booked_slots(UUID, DATE) TO anon, authenticated;
@@ -402,13 +413,22 @@ SECURITY DEFINER
 SET search_path = public
 AS $$
 DECLARE
-  v_sanitized TEXT := regexp_replace(regexp_replace(p_phone, '\s+', '', 'g'), '^(\+20|0020)', '0');
+  v_sanitized TEXT;
   v_blocked BOOLEAN := FALSE;
 BEGIN
-  SELECT is_blocked INTO v_blocked
-  FROM blacklist
-  WHERE (p_salon_id IS NULL OR salon_id = p_salon_id)
-    AND regexp_replace(regexp_replace(client_phone, '\s+', '', 'g'), '^(\+20|0020)', '0') = v_sanitized
+  -- A NULL salon id raises instead of checking every salon's blacklist (REVIEW.md — S6).
+  IF p_salon_id IS NULL THEN
+    RAISE EXCEPTION 'p_salon_id is required'
+      USING ERRCODE = '22023',
+            HINT = 'Pass the salon UUID. A NULL salon id used to check the blacklist of every salon.';
+  END IF;
+
+  v_sanitized := regexp_replace(regexp_replace(p_phone, '\s+', '', 'g'), '^(\+20|0020)', '0');
+
+  SELECT b.is_blocked INTO v_blocked
+  FROM blacklist b
+  WHERE b.salon_id = p_salon_id
+    AND regexp_replace(regexp_replace(b.client_phone, '\s+', '', 'g'), '^(\+20|0020)', '0') = v_sanitized
   LIMIT 1;
 
   RETURN COALESCE(v_blocked, FALSE);

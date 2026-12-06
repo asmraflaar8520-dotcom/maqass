@@ -375,9 +375,18 @@ export async function getBookedSlots(date, salonId = null, barberId = null) {
       }));
   }
 
+  // A booking page without a salon id must not ask the database for "any salon":
+  // that call used to return every salon's bookings (REVIEW.md — B2).
+  if (!salonId) {
+    throw new BookingError(
+      'تعذر تحديد الصالون المطلوب. أعد تحميل صفحة الحجز من رابط الصالون الصحيح.',
+      'SALON_REQUIRED'
+    );
+  }
+
   try {
     const { data, error } = await getDb().rpc('get_booked_slots', {
-      p_salon_id: salonId || null,
+      p_salon_id: salonId,
       p_date: date
     });
 
@@ -418,9 +427,18 @@ export async function checkBlacklist(rawPhone, salonId = null) {
     return { isBlocked: !!(item && item.is_blocked), client: item || null };
   }
 
+  // Same rule as getBookedSlots: no salon id means no blacklist answer.
+  // "Blocked at some salon" is not "blocked here" (REVIEW.md — S6).
+  if (!salonId) {
+    throw new BookingError(
+      'تعذر التحقق من الحجز: الصالون غير محدد. أعد تحميل صفحة الحجز من رابط الصالون الصحيح.',
+      'SALON_REQUIRED'
+    );
+  }
+
   try {
     const { data, error } = await getDb().rpc('is_client_blocked', {
-      p_salon_id: salonId || null,
+      p_salon_id: salonId,
       p_phone: sanitized
     });
 
