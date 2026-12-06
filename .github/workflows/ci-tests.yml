@@ -1,5 +1,10 @@
 name: CI & Security Verification Suite
 
+# Note (docs/CHANGE_PLAN.md — PR1): tests/audit_part1.js and tests/audit_part2.mjs
+# are text-grep scripts. They are deliberately NOT part of this workflow and are
+# not a source of truth: tests/unit/*.test.mjs now covers the same ground by
+# exercising api.js against a fake database.
+
 on:
   push:
     branches: [ main, 'fix/**', 'feat/**' ]
@@ -34,6 +39,12 @@ jobs:
         run: |
           echo "::group::Executing Real Unit Tests"
           node --test tests/unit/*.test.mjs
+          echo "::endgroup::"
+
+      - name: Unit Test Coverage (booking / data layer)
+        run: |
+          echo "::group::Coverage report for api.js and friends"
+          node --test --experimental-test-coverage tests/unit/*.test.mjs
           echo "::endgroup::"
 
       - name: Security Guard - Check for Deprecated / Vulnerable RPCs

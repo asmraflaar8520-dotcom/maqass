@@ -4,7 +4,8 @@
 // & Automatic Zero-Setup Offline Demo Fallback for GitHub Pages
 // =============================================================================
 
-import { supabase, CONFIG } from './config.js';
+import { CONFIG } from './config.js';
+import { getDb } from './db.js';
 import { 
   timeToMinutes, 
   minutesToTime, 
@@ -206,7 +207,7 @@ export async function getSalonSettings(identifier = null) {
   }
 
   try {
-    let q = supabase.from('salons').select('*');
+    let q = getDb().from('salons').select('*');
 
     if (identifier.length === 36 && identifier.includes('-')) {
       q = q.eq('id', identifier);
@@ -244,7 +245,7 @@ export async function getAllBarbers(salonId = null) {
   }
 
   try {
-    let q = supabase
+    let q = getDb()
       .from('barbers')
       .select('id, salon_id, name, is_active, created_at');
 
@@ -275,7 +276,7 @@ export async function getBarbers(salonId = null) {
   }
 
   try {
-    let q = supabase
+    let q = getDb()
       .from('barbers')
       .select('id, salon_id, name, is_active, created_at')
       .eq('is_active', true);
@@ -308,7 +309,7 @@ export async function getActiveServices(salonId = null) {
   }
 
   try {
-    let q = supabase
+    let q = getDb()
       .from('services')
       .select('id, salon_id, name, price, duration_minutes, is_active')
       .eq('is_active', true);
@@ -362,7 +363,7 @@ export async function getBookedSlots(date, salonId = null, barberId = null) {
   }
 
   try {
-    const { data, error } = await supabase.rpc('get_booked_slots', {
+    const { data, error } = await getDb().rpc('get_booked_slots', {
       p_salon_id: salonId || null,
       p_date: date
     });
@@ -406,7 +407,7 @@ export async function checkBlacklist(rawPhone, salonId = null) {
   }
 
   try {
-    const { data, error } = await supabase.rpc('is_client_blocked', {
+    const { data, error } = await getDb().rpc('is_client_blocked', {
       p_salon_id: salonId || null,
       p_phone: sanitized
     });
@@ -490,7 +491,7 @@ export async function createAppointment(payload) {
   // Multi-tenant Hard Kill-switch: Block booking if salon is suspended
   if (payload.salon_id) {
     try {
-      const { data: salonCheck } = await supabase
+      const { data: salonCheck } = await getDb()
         .from('salons')
         .select('is_suspended, suspended_reason')
         .eq('id', payload.salon_id)
@@ -530,7 +531,7 @@ export async function createAppointment(payload) {
   // If barber was 'any' or unassigned, auto-resolve to first active chair to satisfy strict RLS
   if (!insertData.barber_id && insertData.salon_id) {
     try {
-      const { data: bData } = await supabase
+      const { data: bData } = await getDb()
         .from('barbers')
         .select('id')
         .eq('salon_id', insertData.salon_id)
@@ -548,7 +549,7 @@ export async function createAppointment(payload) {
 
   try {
     // Perform minimal insert without .select() to preserve strict RLS zero-PII security
-    const { error } = await supabase
+    const { error } = await getDb()
       .from('appointments')
       .insert(insertData);
 
@@ -623,7 +624,7 @@ export async function signInBarber(email, password = '') {
 
   // Proactively authenticate via Supabase Auth
   try {
-    const { data, error } = await supabase.auth.signInWithPassword({
+    const { data, error } = await getDb().auth.signInWithPassword({
       email: cleanEmail,
       password: cleanPassword
     });
@@ -644,7 +645,7 @@ export async function signInBarber(email, password = '') {
       // Pre-load and cache user's salon in localStorage
       const user = data.user;
       if (user) {
-        const { data: salon } = await supabase
+        const { data: salon } = await getDb()
           .from('salons')
           .select('*')
           .eq('owner_id', user.id)
@@ -690,7 +691,7 @@ export async function resetBarberPassword(email) {
   }
   const redirectTarget = `${targetOrigin}${targetPath}`;
 
-  const { error } = await supabase.auth.resetPasswordForEmail(cleanEmail, {
+  const { error } = await getDb().auth.resetPasswordForEmail(cleanEmail, {
     redirectTo: redirectTarget
   });
 
@@ -719,7 +720,7 @@ export async function updateUserPassword(newPassword) {
     throw new BookingError('كلمة المرور يجب ألا تقل عن 6 أحرف أو أرقام.');
   }
 
-  const { data, error } = await supabase.auth.updateUser({
+  const { data, error } = await getDb().auth.updateUser({
     password: cleanPassword
   });
 
@@ -730,7 +731,7 @@ export async function updateUserPassword(newPassword) {
   sessionStorage.setItem(ADMIN_PASSCODE_KEY, 'true');
 
   if (data?.user) {
-    const { data: salon } = await supabase
+    const { data: salon } = await getDb()
       .from('salons')
       .select('*')
       .eq('owner_id', data.user.id)
@@ -755,7 +756,7 @@ export async function getBarberSession() {
   }
 
   try {
-    const { data } = await supabase.auth.getSession();
+    const { data } = await getDb().auth.getSession();
     if (data?.session) {
       sessionStorage.setItem(ADMIN_PASSCODE_KEY, 'true');
       return true;
@@ -776,7 +777,7 @@ export async function signOutBarber() {
   localStorage.removeItem(CONFIG.STORAGE_KEYS.CURRENT_SALON_ID);
   localStorage.removeItem(CONFIG.STORAGE_KEYS.CURRENT_SALON_SLUG);
   try {
-    await supabase.auth.signOut();
+    await getDb().auth.signOut();
   } catch {
     // Ignore sign out error
   }
@@ -810,7 +811,7 @@ export async function signUpNewSalon({ email, password, salonName, phone, barber
   let activeUser = null;
   let isExistingUser = false;
 
-  const { data: authData, error: authErr } = await supabase.auth.signUp({
+  const { data: authData, error: authErr } = await getDb().auth.signUp({
     email: cleanEmail,
     password: cleanPassword
   });
@@ -830,7 +831,7 @@ export async function signUpNewSalon({ email, password, salonName, phone, barber
 
   // 3. Ensure an active session (call signInWithPassword if needed)
   if (!authData?.session) {
-    const { data: signInData, error: signInErr } = await supabase.auth.signInWithPassword({
+    const { data: signInData, error: signInErr } = await getDb().auth.signInWithPassword({
       email: cleanEmail,
       password: cleanPassword
     });
@@ -864,7 +865,7 @@ export async function signUpNewSalon({ email, password, salonName, phone, barber
   sessionStorage.setItem(ADMIN_PASSCODE_KEY, 'true');
 
   // 4. Check if this user already has an existing registered salon
-  const { data: existingSalon } = await supabase
+  const { data: existingSalon } = await getDb()
     .from('salons')
     .select('*')
     .eq('owner_id', activeUser.id)
@@ -885,7 +886,7 @@ export async function signUpNewSalon({ email, password, salonName, phone, barber
   const randomSuffix = Math.random().toString(36).substring(2, 8);
   const slug = 'salon-' + randomSuffix;
 
-  const { data: salon, error: salonErr } = await supabase
+  const { data: salon, error: salonErr } = await getDb()
     .from('salons')
     .insert({
       owner_id: activeUser.id,
@@ -923,7 +924,7 @@ export async function signUpNewSalon({ email, password, salonName, phone, barber
     }];
   }
 
-  const { data: createdBarbers, error: barberErr } = await supabase
+  const { data: createdBarbers, error: barberErr } = await getDb()
     .from('barbers')
     .insert(barbersToInsert)
     .select();
@@ -941,7 +942,7 @@ export async function signUpNewSalon({ email, password, salonName, phone, barber
     { salon_id: salon.id, name: 'باكيدج كامل (شعر + دقن + ماسك)', price: 150, duration_minutes: 60, is_active: true }
   ];
 
-  await supabase.from('services').insert(defaultServices);
+  await getDb().from('services').insert(defaultServices);
 
   // 8. Store active salon in localStorage
   localStorage.setItem(CONFIG.STORAGE_KEYS.CURRENT_SALON_ID, salon.id);
@@ -960,11 +961,11 @@ export async function getSalonForCurrentBarber() {
   }
 
   try {
-    const { data: sessionData } = await supabase.auth.getSession();
+    const { data: sessionData } = await getDb().auth.getSession();
     const currentUserId = sessionData?.session?.user?.id;
 
     if (currentUserId) {
-      const { data, error } = await supabase
+      const { data, error } = await getDb()
         .from('salons')
         .select('*')
         .eq('owner_id', currentUserId)
@@ -980,7 +981,7 @@ export async function getSalonForCurrentBarber() {
     // Fallback: check localStorage cached ID
     const cachedId = localStorage.getItem(CONFIG.STORAGE_KEYS.CURRENT_SALON_ID);
     if (cachedId) {
-      const { data } = await supabase.from('salons').select('*').eq('id', cachedId).maybeSingle();
+      const { data } = await getDb().from('salons').select('*').eq('id', cachedId).maybeSingle();
       if (data) return data;
     }
 
@@ -998,7 +999,7 @@ export async function manageBarber({ id = null, salonId = null, name, isActive =
   const targetSalonId = salonId || localStorage.getItem(CONFIG.STORAGE_KEYS.CURRENT_SALON_ID);
   try {
     if (id) {
-      const { data, error } = await supabase
+      const { data, error } = await getDb()
         .from('barbers')
         .update({ name: name.trim(), is_active: isActive })
         .eq('id', id)
@@ -1007,7 +1008,7 @@ export async function manageBarber({ id = null, salonId = null, name, isActive =
       if (error) throw error;
       return data;
     } else {
-      const { data, error } = await supabase
+      const { data, error } = await getDb()
         .from('barbers')
         .insert({ salon_id: targetSalonId, name: name.trim(), is_active: isActive })
         .select()
@@ -1025,7 +1026,7 @@ export async function manageBarber({ id = null, salonId = null, name, isActive =
  */
 export async function deleteBarber(barberId) {
   try {
-    const { error } = await supabase
+    const { error } = await getDb()
       .from('barbers')
       .delete()
       .eq('id', barberId);
@@ -1046,13 +1047,13 @@ export async function incrementSalonViews(salonId = null) {
 
   try {
     if (salonId) {
-      const { data, error } = await supabase.rpc('increment_salon_views', { p_salon_id: salonId });
+      const { data, error } = await getDb().rpc('increment_salon_views', { p_salon_id: salonId });
       if (!error && data !== null) {
         sessionStorage.setItem(sessionKey, 'true');
         return data;
       }
     }
-    const { data, error } = await supabase.rpc('increment_views');
+    const { data, error } = await getDb().rpc('increment_views');
     if (!error && data !== null) {
       sessionStorage.setItem(sessionKey, 'true');
       return data;
@@ -1088,7 +1089,7 @@ export async function toggleSalonPause(isPaused, salonId = null) {
 
   try {
     if (targetSalonId) {
-      const { data: salon } = await supabase
+      const { data: salon } = await getDb()
         .from('salons')
         .select('is_suspended')
         .eq('id', targetSalonId)
@@ -1098,7 +1099,7 @@ export async function toggleSalonPause(isPaused, salonId = null) {
         throw new BookingError('لا يمكن تغيير حالة الصالون: الحساب معلق ومقفل من إدارة المنصة 🔒');
       }
 
-      const { error } = await supabase
+      const { error } = await getDb()
         .from('salons')
         .update({ is_paused: isPaused, updated_at: new Date().toISOString() })
         .eq('id', targetSalonId);
@@ -1108,7 +1109,7 @@ export async function toggleSalonPause(isPaused, salonId = null) {
     }
 
     // Fallback: legacy salon_settings table
-    const { error } = await supabase
+    const { error } = await getDb()
       .from('salon_settings')
       .update({ is_paused: isPaused, updated_at: new Date().toISOString() })
       .eq('id', 1);
@@ -1139,7 +1140,7 @@ export async function getTodayAppointments(date, salonId = null, barberId = null
   }
 
   try {
-    let q = supabase
+    let q = getDb()
       .from('appointments')
       .select(`
         id,
@@ -1227,7 +1228,7 @@ export async function updateAppointmentStatus(id, status, clientPhone = '', salo
   }
 
   try {
-    const { data, error } = await supabase
+    const { data, error } = await getDb()
       .from('appointments')
       .update({ status })
       .eq('id', id)
@@ -1258,7 +1259,7 @@ async function handleNoShowBlacklist(rawPhone, salonId) {
   const sanitized = rawPhone.replace(/\s+/g, '').replace(/^(\+20|0020)/, '0');
 
   try {
-    const { data: existing } = await supabase
+    const { data: existing } = await getDb()
       .from('blacklist')
       .select('id, no_show_count, is_blocked')
       .eq('salon_id', salonId)
@@ -1269,7 +1270,7 @@ async function handleNoShowBlacklist(rawPhone, salonId) {
       const newCount = (existing.no_show_count || 1) + 1;
       const shouldBlock = newCount >= 2;
 
-      await supabase
+      await getDb()
         .from('blacklist')
         .update({
           no_show_count: newCount,
@@ -1278,7 +1279,7 @@ async function handleNoShowBlacklist(rawPhone, salonId) {
         })
         .eq('id', existing.id);
     } else {
-      await supabase
+      await getDb()
         .from('blacklist')
         .insert({
           salon_id: salonId,
@@ -1313,7 +1314,7 @@ export async function addWalkInAppointment(serviceId, force = false, salonId = n
       );
     }
   } else if (targetSalonId) {
-    const { data: salonCheck } = await supabase
+    const { data: salonCheck } = await getDb()
       .from('salons')
       .select('is_suspended, suspended_reason')
       .eq('id', targetSalonId)
@@ -1338,7 +1339,7 @@ export async function addWalkInAppointment(serviceId, force = false, salonId = n
     service = getDemoStore().services.find(s => s.id === serviceId);
   } else {
     try {
-      const { data: sData } = await supabase
+      const { data: sData } = await getDb()
         .from('services')
         .select('id, name, duration_minutes, price')
         .eq('id', serviceId)
@@ -1423,7 +1424,7 @@ export async function addWalkInAppointment(serviceId, force = false, salonId = n
   let resolvedBarberId = (barberId && barberId !== 'any') ? barberId : null;
   if (!resolvedBarberId && targetSalonId) {
     try {
-      const { data: bData } = await supabase
+      const { data: bData } = await getDb()
         .from('barbers')
         .select('id')
         .eq('salon_id', targetSalonId)
@@ -1440,7 +1441,7 @@ export async function addWalkInAppointment(serviceId, force = false, salonId = n
   }
 
   try {
-    const { data: walkIn, error: wErr } = await supabase
+    const { data: walkIn, error: wErr } = await getDb()
       .from('appointments')
       .insert({
         salon_id: targetSalonId || null,
@@ -1491,7 +1492,7 @@ export async function saveSalonSettings(settings, salonId = null) {
 
   try {
     if (targetSalonId) {
-      const { data: salon } = await supabase
+      const { data: salon } = await getDb()
         .from('salons')
         .select('is_suspended')
         .eq('id', targetSalonId)
@@ -1501,7 +1502,7 @@ export async function saveSalonSettings(settings, salonId = null) {
         throw new BookingError('لا يمكن حفظ الإعدادات: الحساب معلق ومقفل من إدارة المنصة 🔒');
       }
 
-      const { error } = await supabase
+      const { error } = await getDb()
         .from('salons')
         .update({
           salon_name: settings.salon_name,
@@ -1515,7 +1516,7 @@ export async function saveSalonSettings(settings, salonId = null) {
       return true;
     }
 
-    const { error } = await supabase
+    const { error } = await getDb()
       .from('salon_settings')
       .update({
         salon_name: settings.salon_name,
@@ -1546,7 +1547,7 @@ export async function getAllServices(salonId = null) {
   }
 
   try {
-    let q = supabase
+    let q = getDb()
       .from('services')
       .select('*');
 
@@ -1601,7 +1602,7 @@ export async function manageService(serviceData) {
     const targetSalonId = serviceData.salon_id || localStorage.getItem(CONFIG.STORAGE_KEYS.CURRENT_SALON_ID);
 
     if (targetSalonId) {
-      const { data: salon } = await supabase
+      const { data: salon } = await getDb()
         .from('salons')
         .select('is_suspended')
         .eq('id', targetSalonId)
@@ -1613,7 +1614,7 @@ export async function manageService(serviceData) {
     }
 
     if (serviceData.id) {
-      const { data, error } = await supabase
+      const { data, error } = await getDb()
         .from('services')
         .update({
           name: serviceData.name,
@@ -1628,7 +1629,7 @@ export async function manageService(serviceData) {
       if (error) throw error;
       return data;
     } else {
-      const { data, error } = await supabase
+      const { data, error } = await getDb()
         .from('services')
         .insert({
           salon_id: targetSalonId || null,
@@ -1667,7 +1668,7 @@ export async function toggleServiceStatus(id, isActive) {
   }
 
   try {
-    const { error } = await supabase
+    const { error } = await getDb()
       .from('services')
       .update({ is_active: isActive })
       .eq('id', id);
@@ -1692,7 +1693,7 @@ export async function getBlacklist(salonId = null) {
   }
 
   try {
-    let q = supabase.from('blacklist').select('*');
+    let q = getDb().from('blacklist').select('*');
     if (targetSalonId) {
       q = q.eq('salon_id', targetSalonId);
     }
@@ -1727,7 +1728,7 @@ export async function unblockClient(clientPhone, salonId = null) {
   }
 
   try {
-    let q = supabase
+    let q = getDb()
       .from('blacklist')
       .update({
         is_blocked: false,
@@ -1778,7 +1779,7 @@ export async function loginSuperAdmin({ email, password }) {
   }
 
   try {
-    const { data, error } = await supabase.rpc('super_admin_login', {
+    const { data, error } = await getDb().rpc('super_admin_login', {
       p_email: cleanEmail,
       p_password: password
     });
@@ -1860,7 +1861,7 @@ export async function signOutSuperAdmin() {
   const token = getSuperAdminToken();
   if (token && !isDemoMode()) {
     try {
-      await supabase.rpc('super_admin_logout', { p_token: token });
+      await getDb().rpc('super_admin_logout', { p_token: token });
     } catch (err) {
       console.warn('super_admin_logout RPC warning:', err);
     }
@@ -1900,7 +1901,7 @@ export async function getSuperAdminOverview() {
   }
 
   try {
-    const { data, error } = await supabase.rpc('super_admin_get_overview', {
+    const { data, error } = await getDb().rpc('super_admin_get_overview', {
       p_token: token
     });
 
@@ -1945,7 +1946,7 @@ export async function toggleSalonSuspension({ salonId, suspend, reason = null })
   }
 
   try {
-    const { data, error } = await supabase.rpc('super_admin_toggle_salon', {
+    const { data, error } = await getDb().rpc('super_admin_toggle_salon', {
       p_token: token,
       p_salon_id: salonId,
       p_suspend: suspend,
@@ -1987,7 +1988,7 @@ export async function getSalonAppointmentsAdmin(salonId) {
   if (!token) return [];
 
   try {
-    const { data, error } = await supabase.rpc('super_admin_get_salon_appointments', {
+    const { data, error } = await getDb().rpc('super_admin_get_salon_appointments', {
       p_token: token,
       p_salon_id: salonId
     });
