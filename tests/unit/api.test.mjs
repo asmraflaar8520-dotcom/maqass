@@ -508,3 +508,62 @@ test('20. saveSalonSettings still saves valid hours, including an off day with e
   assert.equal(updates[0].payload.working_hours['0'].close, '23:00');
   assert.equal(updates[0].payload.working_hours['1'].is_off, true);
 });
+
+// -----------------------------------------------------------------------------
+// 21-24. No salon id must never mean "every salon" (docs/REVIEW.md — B2, S6)
+// -----------------------------------------------------------------------------
+
+test('21. getBookedSlots refuses to ask the RPC without a salon id', async () => {
+  const db = useDb({ 'rpc:get_booked_slots': { data: [] } });
+
+  await assert.rejects(
+    () => api.getBookedSlots('2026-12-07'),
+    (err) => err instanceof api.BookingError
+      && err.code === 'SALON_REQUIRED'
+      && /الصالون/.test(err.message)
+  );
+  await assert.rejects(
+    () => api.getBookedSlots('2026-12-07', ''),
+    (err) => err instanceof api.BookingError && err.code === 'SALON_REQUIRED'
+  );
+
+  assert.equal(db.calls.length, 0, 'a missing salon id must never reach the database');
+});
+
+test('22. checkBlacklist refuses to ask the RPC without a salon id', async () => {
+  const db = useDb({ 'rpc:is_client_blocked': { data: true } });
+
+  await assert.rejects(
+    () => api.checkBlacklist('01012345678'),
+    (err) => err instanceof api.BookingError
+      && err.code === 'SALON_REQUIRED'
+      && /الصالون/.test(err.message)
+  );
+  await assert.rejects(
+    () => api.checkBlacklist('01012345678', ''),
+    (err) => err instanceof api.BookingError && err.code === 'SALON_REQUIRED'
+  );
+
+  assert.equal(db.calls.length, 0, 'a missing salon id must never reach the database');
+});
+
+test('23. a real salon id is sent exactly as given, never as null', async () => {
+  const db = useDb({ 'rpc:get_booked_slots': { data: [] } });
+  await api.getBookedSlots('2026-12-07', 'salon-1');
+  assert.deepEqual(db.calls[0].params, { p_salon_id: 'salon-1', p_date: '2026-12-07' });
+});
+
+test('24. a walk-in without a salon id is refused before anything is written', async () => {
+  localStorage.removeItem('maqass_current_salon_id');
+  const db = useDb({
+    'services:select': { data: { id: 'srv-1', name: 'قص شعر', duration_minutes: 30, price: 70 } },
+    'rpc:get_booked_slots': { data: [] },
+    'appointments:insert': { data: { id: 'walk-in-x' }, error: null }
+  });
+
+  await assert.rejects(
+    () => api.addWalkInAppointment('srv-1', true),
+    (err) => err instanceof api.BookingError && err.code === 'SALON_REQUIRED'
+  );
+  assert.equal(db.callsFor('appointments', 'insert').length, 0, 'no walk-in may be written');
+});
