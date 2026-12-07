@@ -1747,6 +1747,14 @@ export async function manageService(serviceData) {
     }
   } catch (err) {
     console.error('Error managing service:', err);
+    // A salon may hold one row per service name (unique index
+    // uq_services_salon_name, see migrations/003_duplicate_services.sql), so
+    // adding or renaming a service onto a name that already exists comes back as
+    // 23505. Say so: the generic save failure reads as "nothing was saved, try
+    // again", which is the one thing that will not work.
+    if (err?.code === '23505' && `${err.message || ''} ${err.details || ''}`.includes('uq_services_salon_name')) {
+      throw new BookingError('هذه الخدمة موجودة بالفعل.', '23505');
+    }
     throw new BookingError('فشل في حفظ بيانات الخدمة.');
   }
 }

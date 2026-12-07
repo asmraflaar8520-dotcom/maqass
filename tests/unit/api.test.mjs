@@ -689,3 +689,61 @@ test('30. addWalkInAppointment still works inside the shift and stops at closing
   );
   assert.equal(db.callsFor('appointments', 'insert').length, 0);
 });
+
+// -----------------------------------------------------------------------------
+// 31-33. manageService: a duplicate service name says so
+//
+// services holds one row per name per salon (unique index uq_services_salon_name,
+// migrations/003_duplicate_services.sql). Without this mapping the owner reads
+// "فشل في حفظ بيانات الخدمة." and retries the same save, which cannot work.
+// -----------------------------------------------------------------------------
+
+const DUPLICATE_SERVICE_ERROR = {
+  code: '23505',
+  message: 'duplicate key value violates unique constraint "uq_services_salon_name"',
+  details: 'Key (salon_id, lower(btrim(name)))=(salon-1, سشوار وتصفيف) already exists.'
+};
+
+test('31. manageService: adding a name the salon already has says so', async () => {
+  const db = useDb({
+    'salons:select': { data: { is_suspended: false } },
+    'services:insert': { error: DUPLICATE_SERVICE_ERROR }
+  });
+
+  await assert.rejects(
+    () => api.manageService({ salon_id: 'salon-1', name: 'سشوار وتصفيف', duration_minutes: 15, price: 30 }),
+    (err) =>
+      err instanceof api.BookingError &&
+      err.message === 'هذه الخدمة موجودة بالفعل.' &&
+      err.code === '23505'
+  );
+  assert.equal(db.callsFor('services', 'insert').length, 1, 'the insert must still be attempted once');
+});
+
+test('32. manageService: renaming a service onto an existing name says the same thing', async () => {
+  const db = useDb({
+    'salons:select': { data: { is_suspended: false } },
+    'services:update': { error: DUPLICATE_SERVICE_ERROR }
+  });
+
+  await assert.rejects(
+    () => api.manageService({ id: 'srv-9', salon_id: 'salon-1', name: 'سشوار وتصفيف', duration_minutes: 15, price: 30 }),
+    (err) =>
+      err instanceof api.BookingError &&
+      err.message === 'هذه الخدمة موجودة بالفعل.' &&
+      err.code === '23505'
+  );
+  assert.equal(db.callsFor('services', 'update').length, 1);
+});
+
+test('33. manageService: any other save failure keeps the generic message', async () => {
+  useDb({
+    'salons:select': { data: { is_suspended: false } },
+    'services:insert': { error: { code: '23503', message: 'insert or update violates foreign key constraint' } }
+  });
+
+  await assert.rejects(
+    () => api.manageService({ salon_id: 'salon-1', name: 'خدمة جديدة', duration_minutes: 15, price: 30 }),
+    (err) => err instanceof api.BookingError && err.message === 'فشل في حفظ بيانات الخدمة.'
+  );
+});
