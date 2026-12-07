@@ -52,6 +52,55 @@ test('both functions raise 22023 for a NULL salon id in both files', () => {
   }
 });
 
+/**
+ * Body of one function, from its `AS $$` to the closing `$$;`.
+ * Scoped on purpose: supabase_schema.sql also filters on salon_id in other
+ * functions (create_booking, admin helpers), so a file-wide match could pass
+ * while the two public RPCs had lost their filter.
+ */
+function functionBody(sql, name) {
+  const start = sql.indexOf(`FUNCTION public.${name}(`);
+  if (start === -1) return null;
+  const bodyStart = sql.indexOf('AS $$', start);
+  if (bodyStart === -1) return null;
+  const bodyEnd = sql.indexOf('$$;', bodyStart + 5);
+  if (bodyEnd === -1) return null;
+  return sql.slice(bodyStart, bodyEnd);
+}
+
+test('both functions still filter by strict equality on the salon id', () => {
+  // The NULL guard is the headline of PR #5, but the equality filter is what
+  // makes the function read one salon instead of all of them. Deleting it left
+  // the suite green, so it gets its own assertion, per function, per file.
+  const EXPECTED_FILTER = {
+    get_booked_slots: /WHERE\s+a\.salon_id\s*=\s*p_salon_id/,
+    is_client_blocked: /WHERE\s+b\.salon_id\s*=\s*p_salon_id/
+  };
+
+  for (const [name, sql] of Object.entries(FILES)) {
+    for (const [fn, pattern] of Object.entries(EXPECTED_FILTER)) {
+      const body = functionBody(sql, fn);
+      assert.ok(body, `${name}: could not find the body of ${fn}`);
+
+      assert.match(
+        body,
+        pattern,
+        `${name}: ${fn} lost its "salon_id = p_salon_id" equality filter`
+      );
+      assert.doesNotMatch(
+        body,
+        /salon_id\s+IS\s+NULL\s+OR/i,
+        `${name}: ${fn} brought back the "IS NULL OR" bypass`
+      );
+      assert.doesNotMatch(
+        body,
+        /OR\s+[a-z]?\.?salon_id\s*=\s*p_salon_id/i,
+        `${name}: ${fn} has an OR alternative next to the salon filter`
+      );
+    }
+  }
+});
+
 test('signatures, SECURITY DEFINER and grants are unchanged', () => {
   for (const [name, sql] of Object.entries(FILES)) {
     assert.match(
