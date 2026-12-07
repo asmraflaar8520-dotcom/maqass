@@ -439,6 +439,9 @@ GRANT EXECUTE ON FUNCTION public.is_client_blocked(UUID, TEXT) TO anon, authenti
 
 -- =============================================================================
 -- 9. ATOMIC RPC FUNCTIONS: increment_salon_views
+--    Throttled: one count per caller per 30 minutes, and at most 300 counts per
+--    salon per hour, so the anon key cannot inflate a counter (live sweep —
+--    inflatable view counter). The guard lives in section 14.
 -- =============================================================================
 CREATE OR REPLACE FUNCTION increment_salon_views(p_salon_id UUID)
 RETURNS BIGINT
@@ -448,7 +451,43 @@ SET search_path = public
 AS $$
 DECLARE
   v_updated_views BIGINT;
+  v_client        TEXT;
+  v_salon_hits    INTEGER;
+  v_client_hits   INTEGER;
 BEGIN
+  -- Same answer as before for an id that is not a salon (and for NULL): NULL,
+  -- with nothing written.
+  IF NOT EXISTS (SELECT 1 FROM salons WHERE id = p_salon_id) THEN
+    RETURN NULL;
+  END IF;
+
+  v_client := public.request_client_key();
+
+  -- 1. Ceiling first, so a forged-header loop cannot even grow the counter table.
+  v_salon_hits := public.throttle_hit('salon_views_hour', p_salon_id::text, 3600);
+
+  IF v_salon_hits = 1 THEN
+    -- Housekeeping, once per salon per hour: the table only needs today's windows.
+    DELETE FROM public.request_throttle WHERE window_start < now() - INTERVAL '1 day';
+  END IF;
+
+  IF v_salon_hits > 300 THEN
+    SELECT total_views INTO v_updated_views FROM salons WHERE id = p_salon_id;
+    RETURN v_updated_views;
+  END IF;
+
+  -- 2. One count per caller per 30 minutes: a reload is not a new visit.
+  v_client_hits := public.throttle_hit(
+    'salon_views_session',
+    p_salon_id::text || '|' || v_client,
+    1800
+  );
+
+  IF v_client_hits > 1 THEN
+    SELECT total_views INTO v_updated_views FROM salons WHERE id = p_salon_id;
+    RETURN v_updated_views;
+  END IF;
+
   UPDATE salons
   SET total_views = total_views + 1,
       updated_at = now()
@@ -462,7 +501,9 @@ $$;
 GRANT EXECUTE ON FUNCTION increment_salon_views(UUID) TO anon;
 GRANT EXECUTE ON FUNCTION increment_salon_views(UUID) TO authenticated;
 
--- Maintain legacy increment_views() for backward compatibility
+-- Maintain legacy increment_views() for backward compatibility.
+-- js/api.js falls back to it when it has no salon id, so it must not be a way
+-- around the guard: it picks the salon and hands over to increment_salon_views().
 CREATE OR REPLACE FUNCTION increment_views()
 RETURNS BIGINT
 LANGUAGE plpgsql
@@ -470,15 +511,19 @@ SECURITY DEFINER
 SET search_path = public
 AS $$
 DECLARE
-  v_updated_views BIGINT;
+  v_salon_id UUID;
 BEGIN
-  UPDATE salons
-  SET total_views = total_views + 1,
-      updated_at = now()
+  SELECT id INTO v_salon_id
+  FROM salons
   WHERE slug = 'main' OR id = '00000000-0000-0000-0000-000000000001'::uuid
-  RETURNING total_views INTO v_updated_views;
+  ORDER BY (slug = 'main') DESC
+  LIMIT 1;
 
-  RETURN v_updated_views;
+  IF v_salon_id IS NULL THEN
+    RETURN NULL;
+  END IF;
+
+  RETURN public.increment_salon_views(v_salon_id);
 END;
 $$;
 
@@ -948,6 +993,7 @@ DECLARE
   v_salon RECORD;
   v_sanitized_phone TEXT;
   v_active_count INT;
+  v_client TEXT;
 BEGIN
   -- 1. Ensure salon exists and check suspension & pause status
   SELECT is_suspended, is_paused, suspended_reason INTO v_salon
@@ -1010,6 +1056,23 @@ BEGIN
     RAISE EXCEPTION 'لا يمكن حجز أكثر من موعدين نشطين لنفس الرقم في نفس اليوم' USING ERRCODE = 'P0006';
   END IF;
 
+  -- 6. Anonymous bookings are limited per caller address (REVIEW.md — B5).
+  --    auth.uid() is NULL for the public page and set for a signed-in owner, so
+  --    a walk-in or a phone booking taken at the desk is never limited.
+  IF auth.uid() IS NULL AND NEW.booking_type = 'online' THEN
+    v_client := public.request_client_key();
+
+    IF public.throttle_hit('anon_booking_10m', v_client, 600) > 6 THEN
+      RAISE EXCEPTION 'تم إرسال عدد كبير من الحجوزات من هذا الاتصال. يرجى المحاولة بعد بضع دقائق أو الاتصال بالصالون مباشرة.'
+        USING ERRCODE = 'P0007';
+    END IF;
+
+    IF public.throttle_hit('anon_booking_1h', v_client, 3600) > 20 THEN
+      RAISE EXCEPTION 'تم إرسال عدد كبير من الحجوزات من هذا الاتصال. يرجى المحاولة بعد قليل أو الاتصال بالصالون مباشرة.'
+        USING ERRCODE = 'P0007';
+    END IF;
+  END IF;
+
   RETURN NEW;
 END;
 $$;
@@ -1020,4 +1083,111 @@ BEFORE INSERT ON appointments
 FOR EACH ROW
 EXECUTE FUNCTION public.validate_appointment_insert();
 
+-- =============================================================================
+-- 14. ANONYMOUS RATE LIMITS (live sweep — inflatable view counter; REVIEW.md — B5)
+-- migrations/004_anon_rate_limits.sql applies the same changes to an existing
+-- project. This section is what a fresh project is built from.
+-- =============================================================================
+-- One small counter table and one atomic helper, shared by the view counter
+-- (section 9) and the anonymous booking guard (section 13).
+CREATE TABLE IF NOT EXISTS public.request_throttle (
+  bucket       TEXT        NOT NULL,
+  subject      TEXT        NOT NULL,
+  window_start TIMESTAMPTZ NOT NULL,
+  hits         INTEGER     NOT NULL DEFAULT 0,
+  PRIMARY KEY (bucket, subject, window_start)
+);
 
+COMMENT ON TABLE public.request_throttle IS
+  'Fixed-window counters for the anonymous guards. Read and written only by SECURITY DEFINER functions: RLS is on with no policies, and anon/authenticated have no grants.';
+
+ALTER TABLE public.request_throttle ENABLE ROW LEVEL SECURITY;
+REVOKE ALL ON TABLE public.request_throttle FROM anon, authenticated;
+
+CREATE INDEX IF NOT EXISTS idx_request_throttle_window
+  ON public.request_throttle(window_start);
+
+-- Counts one hit and returns the running total for this window. The
+-- INSERT ... ON CONFLICT DO UPDATE is one atomic statement, so two requests
+-- arriving together cannot both read "1" and both write "2".
+CREATE OR REPLACE FUNCTION public.throttle_hit(
+  p_bucket         TEXT,
+  p_subject        TEXT,
+  p_window_seconds INTEGER
+)
+RETURNS INTEGER
+LANGUAGE plpgsql
+SECURITY DEFINER
+SET search_path = public
+AS $$
+DECLARE
+  v_window_start TIMESTAMPTZ;
+  v_hits INTEGER;
+BEGIN
+  -- Bad arguments are a programming error, not something a caller can reach:
+  -- this function is revoked from PUBLIC. Default SQLSTATE P0001 is enough.
+  IF p_bucket IS NULL OR p_subject IS NULL THEN
+    RAISE EXCEPTION 'throttle_hit needs a bucket and a subject';
+  END IF;
+
+  IF p_window_seconds IS NULL OR p_window_seconds <= 0 THEN
+    RAISE EXCEPTION 'throttle_hit needs a positive window in seconds';
+  END IF;
+
+  v_window_start := to_timestamp(
+    (floor(extract(epoch FROM clock_timestamp()) / p_window_seconds) * p_window_seconds)::double precision
+  );
+
+  INSERT INTO public.request_throttle AS t (bucket, subject, window_start, hits)
+  VALUES (p_bucket, left(p_subject, 120), v_window_start, 1)
+  ON CONFLICT (bucket, subject, window_start)
+  DO UPDATE SET hits = t.hits + 1
+  RETURNING t.hits INTO v_hits;
+
+  RETURN v_hits;
+END;
+$$;
+
+-- Only the SECURITY DEFINER functions above use these two; exposing them would
+-- let anyone burn another caller's quota or grow the table.
+REVOKE ALL ON FUNCTION public.throttle_hit(TEXT, TEXT, INTEGER) FROM PUBLIC;
+
+-- The caller's address, as far as PostgREST can tell: the first entry of
+-- x-forwarded-for. With no request context (SQL Editor, cron) every caller
+-- shares the key 'unknown', which can only undercount.
+CREATE OR REPLACE FUNCTION public.request_client_key()
+RETURNS TEXT
+LANGUAGE plpgsql
+STABLE
+SET search_path = public
+AS $$
+DECLARE
+  v_headers   JSON;
+  v_forwarded TEXT;
+BEGIN
+  BEGIN
+    v_headers := current_setting('request.headers', true)::json;
+  EXCEPTION WHEN OTHERS THEN
+    v_headers := NULL;
+  END;
+
+  IF v_headers IS NULL THEN
+    RETURN 'unknown';
+  END IF;
+
+  v_forwarded := COALESCE(
+    v_headers ->> 'x-forwarded-for',
+    v_headers ->> 'x-real-ip',
+    ''
+  );
+  v_forwarded := btrim(split_part(v_forwarded, ',', 1));
+
+  IF v_forwarded = '' THEN
+    RETURN 'unknown';
+  END IF;
+
+  RETURN left(v_forwarded, 64);
+END;
+$$;
+
+REVOKE ALL ON FUNCTION public.request_client_key() FROM PUBLIC;
