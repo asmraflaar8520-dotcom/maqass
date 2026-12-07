@@ -95,7 +95,7 @@ test('one count per caller per 30 minutes', () => {
   for (const [name, sql] of Object.entries(FILES)) {
     const body = functionBody(sql, 'increment_salon_views');
     assert.match(body, /'salon_views_session'/, `${name}: the per-caller window is gone`);
-    assert.match(body, /1800/, `${name}: the per-caller window is no longer 30 minutes`);
+    assert.match(body, /\b1800\b/, `${name}: the per-caller window is no longer 30 minutes`);
     assert.match(body, /v_client_hits > 1/, `${name}: a second call in the window is counted again`);
     assert.match(body, /request_client_key\(\)/, `${name}: the caller key is no longer read`);
   }
@@ -107,8 +107,8 @@ test('a salon cannot move more than 300 times an hour', () => {
   for (const [name, sql] of Object.entries(FILES)) {
     const body = functionBody(sql, 'increment_salon_views');
     assert.match(body, /'salon_views_hour'/, `${name}: the per-salon ceiling is gone`);
-    assert.match(body, /3600/, `${name}: the per-salon ceiling is no longer hourly`);
-    assert.match(body, /v_salon_hits > 300/, `${name}: the ceiling no longer stops at 300`);
+    assert.match(body, /\b3600\b/, `${name}: the per-salon ceiling is no longer hourly`);
+    assert.match(body, /v_salon_hits > 300\b/, `${name}: the ceiling no longer stops at 300`);
   }
 });
 
