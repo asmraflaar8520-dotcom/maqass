@@ -148,6 +148,13 @@ body {
   gap: 12px;
 }
 
+/* The header's share row is a horizontal scroller, so on a 390px screen its last
+   button (معاينة الحجز) was cut off at the edge. Let the buttons wrap instead;
+   the row is wide enough at desktop widths that it never wraps there. */
+.brand-header > div {
+  flex-wrap: wrap;
+}
+
 .brand-info {
   display: flex;
   align-items: center;
@@ -820,6 +827,14 @@ body {
   background: var(--gold-primary);
   color: #090d12;
   box-shadow: var(--shadow-sm);
+}
+
+/* The dashboard tab labels wrap instead of spilling over their neighbour: on a
+   390px screen "إعدادات الصالون والحظر" is wider than the third of the bar it is
+   given, so the three labels used to draw on top of each other. The two tabs of
+   the login modal still fit on one line, so they keep the nowrap above. */
+.tabs-bar .tab-btn {
+  white-space: normal;
 }
 
 /* Queue Cards */
