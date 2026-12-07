@@ -567,3 +567,125 @@ test('24. a walk-in without a salon id is refused before anything is written', a
   );
   assert.equal(db.callsFor('appointments', 'insert').length, 0, 'no walk-in may be written');
 });
+
+// -----------------------------------------------------------------------------
+// 25-31. The walk-in hour guard and the mangled-link guard
+//        (fix/walkin-hours — the walk-in hour gap found on 7 Dec + D1)
+// -----------------------------------------------------------------------------
+
+/** Salon row as the walk-in flow reads it: suspension plus its own hours. */
+function salonWithHours(hours) {
+  return { data: { is_suspended: false, suspended_reason: null, working_hours: hours } };
+}
+
+const SUNDAY_SHIFT = {
+  '0': { open: '11:00', close: '23:00', day_ar: 'الأحد', is_off: false }
+};
+
+test('25. getSalonSettings: a mangled slug is a wrong link and never reaches the database', async () => {
+  // Sent as-is these used to die at the edge with HTTP 403, and the page then
+  // told the customer to check their internet (REVIEW.md — D1).
+  for (const bad of ["x' OR 1=1--", '<script>alert(1)</script>', 'a,b', 'salon name', '#']) {
+    const db = useDb();
+    assert.equal(await api.getSalonSettings(bad), null, `${bad} must read as a wrong link`);
+    assert.equal(db.calls.length, 0, `${bad} must not be sent to the database`);
+  }
+});
+
+test('26. getSalonSettings: slugs are case-insensitive and an empty link is not a query', async () => {
+  let db = useDb({ 'salons:select': { data: { id: 'salon-1', slug: 'main' } } });
+  assert.deepEqual(await api.getSalonSettings('MAIN'), { id: 'salon-1', slug: 'main' });
+  assert.deepEqual(db.calls[0].filters, [['slug', 'main']], 'the query uses the lowercased slug');
+
+  db = useDb();
+  assert.equal(await api.getSalonSettings('   '), null);
+  assert.equal(await api.getSalonSettings(''), null);
+  assert.equal(db.calls.length, 0, 'a blank link must not hit the database');
+});
+
+test('27. addWalkInAppointment refuses a walk-in before the salon opens', async (t) => {
+  t.mock.timers.enable({ apis: ['Date'], now: Date.parse('2026-12-06T05:00:00Z') }); // 07:00 Cairo, Sunday
+  assert.equal(getEgyptLocalTimeMinutes(), 7 * 60);
+
+  const db = useDb({ 'salons:select': salonWithHours(SUNDAY_SHIFT) });
+
+  await assert.rejects(
+    () => api.addWalkInAppointment('srv-1', true, 'salon-1', 'b1'),
+    (err) =>
+      err instanceof api.BookingError &&
+      err.code === 'SALON_CLOSED' &&
+      /الصالون مقفول دلوقتي/.test(err.message) &&
+      /11:00 ص/.test(err.message) &&
+      /11:00 م/.test(err.message)
+  );
+  assert.equal(db.callsFor('services', 'select').length, 0, 'no service is read for a closed salon');
+  assert.equal(db.callsFor('appointments', 'insert').length, 0, 'nothing may be written');
+});
+
+test('28. addWalkInAppointment refuses a walk-in after closing', async (t) => {
+  t.mock.timers.enable({ apis: ['Date'], now: Date.parse('2026-12-06T21:30:00Z') }); // 23:30 Cairo
+  assert.equal(getEgyptLocalTimeMinutes(), 23 * 60 + 30);
+
+  const db = useDb({ 'salons:select': salonWithHours(SUNDAY_SHIFT) });
+
+  await assert.rejects(
+    () => api.addWalkInAppointment('srv-1', true, 'salon-1', 'b1'),
+    (err) => err instanceof api.BookingError && err.code === 'SALON_CLOSED'
+  );
+  assert.equal(db.callsFor('appointments', 'insert').length, 0);
+});
+
+test('29. addWalkInAppointment refuses a walk-in on the salon day off', async (t) => {
+  t.mock.timers.enable({ apis: ['Date'], now: Date.parse('2026-12-06T12:00:00Z') }); // 14:00 Cairo, inside the shift
+
+  const db = useDb({
+    'salons:select': salonWithHours({
+      '0': { open: '11:00', close: '23:00', day_ar: 'الأحد', is_off: true }
+    })
+  });
+
+  await assert.rejects(
+    () => api.addWalkInAppointment('srv-1', true, 'salon-1', 'b1'),
+    (err) =>
+      err instanceof api.BookingError &&
+      err.code === 'SALON_CLOSED' &&
+      /عطلة اليوم \(الأحد\)/.test(err.message)
+  );
+  assert.equal(db.callsFor('appointments', 'insert').length, 0);
+});
+
+test('30. addWalkInAppointment still works inside the shift and stops at closing time', async (t) => {
+  // 22:30 Cairo: a 30-minute walk-in fits exactly until 23:00.
+  t.mock.timers.enable({ apis: ['Date'], now: Date.parse('2026-12-06T20:30:00Z') });
+  assert.equal(getEgyptLocalTimeMinutes(), 22 * 60 + 30);
+
+  let db = useDb({
+    'salons:select': salonWithHours(SUNDAY_SHIFT),
+    'services:select': { data: { id: 'srv-1', name: 'قص شعر', duration_minutes: 30, price: 70 } },
+    'rpc:get_booked_slots': { data: [] },
+    'appointments:insert': { data: { id: 'walk-in-1' }, error: null }
+  });
+
+  const created = await api.addWalkInAppointment('srv-1', true, 'salon-1', 'b1');
+  assert.equal(created.id, 'walk-in-1');
+  const payload = db.callsFor('appointments', 'insert')[0].payload;
+  assert.equal(payload.start_time, '22:30:00');
+  assert.equal(payload.end_time, '23:00:00', 'a walk-in may not run past closing');
+
+  // 22:45 Cairo with a 60-minute service: it would end at 23:45, after closing.
+  t.mock.timers.setTime(Date.parse('2026-12-06T20:45:00Z'));
+  db = useDb({
+    'salons:select': salonWithHours(SUNDAY_SHIFT),
+    'services:select': { data: { id: 'srv-1', name: 'باكيدج', duration_minutes: 60, price: 150 } },
+    'rpc:get_booked_slots': { data: [] }
+  });
+
+  await assert.rejects(
+    () => api.addWalkInAppointment('srv-1', true, 'salon-1', 'b1'),
+    (err) =>
+      err instanceof api.BookingError &&
+      err.code === 'NO_SLOT_BEFORE_CLOSE' &&
+      /قبل إغلاق الصالون/.test(err.message)
+  );
+  assert.equal(db.callsFor('appointments', 'insert').length, 0);
+});
