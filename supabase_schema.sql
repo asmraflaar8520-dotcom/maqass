@@ -75,6 +75,16 @@ END $$;
 
 CREATE INDEX IF NOT EXISTS idx_services_salon ON services(salon_id, is_active);
 
+-- One row per service name per salon: the same service cannot be saved twice.
+-- Names are compared after trimming spaces and ignoring case, so "قص شعر" and
+-- "قص شعر  " are the same service. NULL salon_id rows are the legacy global
+-- templates and are left unconstrained. On an existing database that already
+-- holds duplicates, run migrations/003_duplicate_services.sql first: it merges
+-- them and then creates this same index.
+CREATE UNIQUE INDEX IF NOT EXISTS uq_services_salon_name
+  ON services(salon_id, lower(btrim(name)))
+  WHERE salon_id IS NOT NULL;
+
 -- =============================================================================
 -- 4. APPOINTMENTS (Schedule, Queue & Walk-ins)
 -- =============================================================================
