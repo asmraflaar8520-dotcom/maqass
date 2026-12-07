@@ -649,6 +649,30 @@ $$;
 GRANT EXECUTE ON FUNCTION public.verify_admin_session(UUID) TO anon, authenticated;
 
 -- Super Admin Login RPC (Returns 24h session token)
+-- S2 (REVIEW.md): one generic answer whether the email is unknown or the password is
+-- wrong, plus a 15-minute lock after repeated failures. S1: a NULL password_hash
+-- is a failure, not a session. Same table and same function
+-- body as migrations/002_admin_login_throttle.sql, so a fresh project and an existing
+-- one end up identical.
+CREATE TABLE IF NOT EXISTS public.admin_login_attempts (
+  id           BIGSERIAL PRIMARY KEY,
+  email        TEXT NOT NULL,
+  ip           TEXT,
+  success      BOOLEAN NOT NULL DEFAULT false,
+  attempted_at TIMESTAMPTZ NOT NULL DEFAULT now()
+);
+
+CREATE INDEX IF NOT EXISTS idx_admin_login_attempts_email_time
+  ON public.admin_login_attempts (email, attempted_at DESC);
+
+CREATE INDEX IF NOT EXISTS idx_admin_login_attempts_ip_time
+  ON public.admin_login_attempts (ip, attempted_at DESC);
+
+ALTER TABLE public.admin_login_attempts ENABLE ROW LEVEL SECURITY;
+
+-- -----------------------------------------------------------------------------
+-- S2 — one generic answer, and a 15-minute lock after repeated failures
+-- -----------------------------------------------------------------------------
 CREATE OR REPLACE FUNCTION public.super_admin_login(p_email TEXT, p_password TEXT)
 RETURNS JSONB
 LANGUAGE plpgsql
@@ -656,12 +680,52 @@ SECURITY DEFINER
 SET search_path = public, extensions
 AS $$
 DECLARE
+  c_window          CONSTANT INTERVAL := interval '15 minutes';
+  c_max_email_fails CONSTANT INT := 5;
+  c_max_ip_fails    CONSTANT INT := 25;
+  c_generic         CONSTANT TEXT := 'البريد الإلكتروني أو كلمة المرور غير صحيحة.';
+  c_locked          CONSTANT TEXT := 'محاولات دخول كثيرة على هذا الحساب. استنى 15 دقيقة وجرب تاني.';
+
   v_clean_email TEXT := lower(trim(p_email));
-  v_admin RECORD;
-  v_token UUID;
+  v_headers     JSONB;
+  v_ip          TEXT;
+  v_admin       RECORD;
+  v_fails       INT;
+  v_token       UUID;
 BEGIN
   IF v_clean_email = '' OR p_password = '' THEN
     RETURN jsonb_build_object('success', false, 'message', 'يرجى إدخال البريد الإلكتروني وكلمة المرور.');
+  END IF;
+
+  -- Real client IP when the call came through PostgREST; NULL in the SQL editor.
+  v_headers := nullif(current_setting('request.headers', true), '')::jsonb;
+  v_ip := nullif(split_part(coalesce(v_headers ->> 'x-forwarded-for', ''), ',', 1), '');
+
+  -- One day is far more than the 15-minute window; keeps the table tiny.
+  DELETE FROM admin_login_attempts WHERE attempted_at < now() - interval '1 day';
+
+  -- Throttle BEFORE the lookup: a locked real account and a locked unknown
+  -- email answer exactly the same way.
+  SELECT count(*) INTO v_fails
+  FROM admin_login_attempts
+  WHERE email = v_clean_email
+    AND NOT success
+    AND attempted_at > now() - c_window;
+
+  IF v_fails >= c_max_email_fails THEN
+    RETURN jsonb_build_object('success', false, 'message', c_locked);
+  END IF;
+
+  IF v_ip IS NOT NULL THEN
+    SELECT count(*) INTO v_fails
+    FROM admin_login_attempts
+    WHERE ip = v_ip
+      AND NOT success
+      AND attempted_at > now() - c_window;
+
+    IF v_fails >= c_max_ip_fails THEN
+      RETURN jsonb_build_object('success', false, 'message', c_locked);
+    END IF;
   END IF;
 
   -- 1. Lookup admin by email
@@ -669,19 +733,31 @@ BEGIN
   FROM platform_admins
   WHERE lower(email) = v_clean_email;
 
+  -- 2. Unknown email: spend the same bcrypt work as a real check, record the
+  --    failure, and answer with the same message as a wrong password.
   IF v_admin.id IS NULL THEN
-    RETURN jsonb_build_object('success', false, 'message', 'البريد الإلكتروني غير مسجل كمالك للمنصة.');
+    PERFORM crypt(p_password, gen_salt('bf', 6));
+    INSERT INTO admin_login_attempts (email, ip) VALUES (v_clean_email, v_ip);
+    RETURN jsonb_build_object('success', false, 'message', c_generic);
   END IF;
 
-  -- 2. Verify Bcrypt password hash
-  IF v_admin.password_hash != crypt(p_password, v_admin.password_hash) THEN
-    RETURN jsonb_build_object('success', false, 'message', 'كلمة المرور غير صحيحة.');
+  -- 3. Verify Bcrypt password hash. A NULL hash used to make this comparison
+  --    NULL, which IF reads as false, so the code went on to create a session
+  --    for anyone (REVIEW.md — S1). A NULL hash is now a failure, and it
+  --    answers with the same generic message as a wrong password.
+  IF v_admin.password_hash IS NULL
+     OR v_admin.password_hash <> crypt(p_password, v_admin.password_hash) THEN
+    INSERT INTO admin_login_attempts (email, ip) VALUES (v_clean_email, v_ip);
+    RETURN jsonb_build_object('success', false, 'message', c_generic);
   END IF;
 
-  -- 3. Create 24-hour session token
+  -- 4. Create 24-hour session token
   INSERT INTO admin_sessions (admin_id, expires_at)
   VALUES (v_admin.id, now() + interval '24 hours')
   RETURNING token INTO v_token;
+
+  -- A good login clears this email's recent failures.
+  DELETE FROM admin_login_attempts WHERE email = v_clean_email AND NOT success;
 
   RETURN jsonb_build_object(
     'success', true,
