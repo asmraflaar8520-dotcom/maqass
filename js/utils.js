@@ -232,6 +232,48 @@ export function getWorkingDaySchedule(workingHours = {}, dateStr) {
 }
 
 /**
+ * The day's working window in minutes, with an overnight close pushed past
+ * midnight: 20:00-02:00 is 1200 to 1560, not 1200 to 120.
+ * Returns null for a day with no usable hours: off, malformed, or open == close.
+ * @param {Object} schedule - as returned by getWorkingDaySchedule
+ * @returns {{open: number, close: number}|null}
+ */
+export function getWorkingWindowMinutes(schedule) {
+  if (!schedule || schedule.is_off) return null;
+
+  // A day with no opening or closing time is not a working day: it used to be
+  // read as a day that opens at 00:00 (REVIEW.md — L4).
+  if (!isValidTimeString(schedule.open) || !isValidTimeString(schedule.close)) return null;
+
+  const open = timeToMinutes(schedule.open);
+  let close = timeToMinutes(schedule.close);
+
+  // Handle midnight crossing (e.g. opens 11:00 AM / 660 mins, closes 01:00 AM / 60 + 1440 = 1500 mins)
+  if (close < open) close += 1440;
+
+  // Opening equal to closing is not a 25-hour day, it is a day with no hours:
+  // the old `<=` here added 24 hours and produced slots from 11:00 to 11:00
+  // (REVIEW.md — L4).
+  if (close <= open) return null;
+
+  return { open, close };
+}
+
+/**
+ * True when a wall-clock minute (0-1439) falls inside a working window. After
+ * midnight the minute is read as part of the window that opened the day before,
+ * so 00:30 is inside 20:00-02:00 and 03:00 is not.
+ * @param {{open: number, close: number}|null} window
+ * @param {number} minutes
+ * @returns {boolean}
+ */
+export function isMinuteInWorkingWindow(window, minutes) {
+  if (!window) return false;
+  const minute = minutes < window.open ? minutes + 1440 : minutes;
+  return minute >= window.open && minute < window.close;
+}
+
+/**
  * Drops the cached copy of a salon (and its services) for one slug.
  * Used when the network answers "no such salon", so a browser that once
  * visited a bad link cannot keep showing that salon's name (REVIEW.md — D1).
@@ -284,30 +326,16 @@ export function calculateAvailableSlots(
   activeBarbers = [],
   selectedBarberId = 'any'
 ) {
-  if (!workingDaySchedule || workingDaySchedule.is_off) {
+  // One rule for a day's hours, shared with the walk-in flow: off, malformed
+  // and open == close are days with no slots, and an overnight close is pushed
+  // past midnight (REVIEW.md — L4).
+  const dayWindow = getWorkingWindowMinutes(workingDaySchedule);
+  if (!dayWindow) {
     return [];
   }
 
-  // A day with no opening or closing time is not a working day: it used to be
-  // read as a day that opens at 00:00 (REVIEW.md — L4).
-  if (!isValidTimeString(workingDaySchedule.open) || !isValidTimeString(workingDaySchedule.close)) {
-    return [];
-  }
-
-  const openMinutes = timeToMinutes(workingDaySchedule.open);
-  let closeMinutes = timeToMinutes(workingDaySchedule.close);
-
-  // Handle midnight crossing (e.g. opens 11:00 AM / 660 mins, closes 01:00 AM / 60 + 1440 = 1500 mins)
-  if (closeMinutes < openMinutes) {
-    closeMinutes += 1440;
-  }
-
-  // Opening equal to closing is not a 25-hour day, it is a day with no hours:
-  // the old `<=` here added 24 hours and produced slots from 11:00 to 11:00
-  // (REVIEW.md — L4).
-  if (closeMinutes <= openMinutes) {
-    return [];
-  }
+  const openMinutes = dayWindow.open;
+  const closeMinutes = dayWindow.close;
 
   // Pre-filter active appointments that occupy the chair
   const activeBookings = bookedAppointments

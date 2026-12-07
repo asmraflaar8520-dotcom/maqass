@@ -13,6 +13,8 @@ import {
   getEgyptLocalDate, 
   getEgyptLocalTimeMinutes,
   getWorkingDaySchedule,
+  getWorkingWindowMinutes,
+  isMinuteInWorkingWindow,
   validateWorkingHours
 } from './utils.js';
 
@@ -1390,8 +1392,14 @@ export async function addWalkInAppointment(serviceId, force = false, salonId = n
   // the salon is off, and the queue then showed "on the chair now" at 00:10
   // for a salon that opens at 11:00.
   const daySchedule = salonRow ? getWorkingDaySchedule(salonRow.working_hours, todayEgypt) : null;
-  const openMins = daySchedule ? timeToMinutes(daySchedule.open) : 0;
-  const closeMins = daySchedule ? Math.min(timeToMinutes(daySchedule.close) || 1440, 1440) : 1440;
+
+  // The same rule generateSlots uses: an overnight close (20:00-02:00) is
+  // 1200-1560, so 00:30 counts as inside the shift instead of before opening,
+  // and the slot limit is 02:00 rather than minute 120.
+  const dayWindow = daySchedule ? getWorkingWindowMinutes(daySchedule) : null;
+  const closedMessage = daySchedule
+    ? `الصالون مقفول دلوقتي، مواعيد العمل اليوم من ${formatTime12H(daySchedule.open)} لـ ${formatTime12H(daySchedule.close)}.`
+    : '';
 
   if (daySchedule) {
     if (daySchedule.is_off) {
@@ -1401,12 +1409,14 @@ export async function addWalkInAppointment(serviceId, force = false, salonId = n
       );
     }
 
-    if (currentMins < openMins || currentMins >= closeMins) {
-      throw new BookingError(
-        `الصالون مقفول دلوقتي، مواعيد العمل اليوم من ${formatTime12H(daySchedule.open)} لـ ${formatTime12H(daySchedule.close)}.`,
-        'SALON_CLOSED'
-      );
+    // Off, malformed hours and open == close all come back as null: a day with
+    // no hours is closed, not a day that never closes.
+    if (!dayWindow || !isMinuteInWorkingWindow(dayWindow, currentMins)) {
+      throw new BookingError(closedMessage, 'SALON_CLOSED');
     }
+
+    // After midnight, "now" belongs to the window that opened the day before.
+    if (slotStart < dayWindow.open) slotStart += 1440;
   }
 
   let service = null;
@@ -1441,10 +1451,17 @@ export async function addWalkInAppointment(serviceId, force = false, salonId = n
 
   // Fetch booked slots for today
   const booked = await getBookedSlots(todayEgypt, targetSalonId, barberId);
-  const activeIntervals = booked.map(b => ({
-    start: timeToMinutes(b.start_time),
-    end: timeToMinutes(b.end_time)
-  }));
+  // Same minute space as slotStart: after midnight a 00:30 booking becomes
+  // 1470, so it collides with a 00:30 walk-in instead of being ignored.
+  const activeIntervals = booked.map(b => {
+    let start = timeToMinutes(b.start_time);
+    let end = timeToMinutes(b.end_time);
+    if (dayWindow && start < dayWindow.open) {
+      start += 1440;
+      end += 1440;
+    }
+    return { start, end };
+  });
 
   // Buffer Check: find next upcoming active booking
   const upcomingBookings = booked
@@ -1471,14 +1488,22 @@ export async function addWalkInAppointment(serviceId, force = false, salonId = n
 
   // Find first collision-free slot that also ends before the salon closes
   let foundSlot = null;
-  const slotLimit = daySchedule ? closeMins : 1439;
+  const slotLimit = dayWindow ? dayWindow.close : 1439;
   for (let testStart = slotStart; testStart + duration <= slotLimit; testStart += 5) {
     const testEnd = testStart + duration;
+
+    // A slot that ends exactly at midnight would be stored as end_time '00:00',
+    // earlier than its start, and the database CHECK rejects it (REVIEW.md — B4).
+    // generateSlots skips that slot too; the walk-in now does the same.
+    if (testStart < 1440 && testEnd >= 1440) continue;
+
     const collides = activeIntervals.some(b => testStart < b.end && testEnd > b.start);
     if (!collides) {
+      const normStart = testStart >= 1440 ? testStart - 1440 : testStart;
+      const normEnd = testEnd >= 1440 ? testEnd - 1440 : testEnd;
       foundSlot = {
-        start: minutesToTime(testStart),
-        end: minutesToTime(testEnd)
+        start: minutesToTime(normStart),
+        end: minutesToTime(normEnd)
       };
       break;
     }

@@ -7,7 +7,9 @@ import {
   getEgyptLocalTimeMinutes,
   calculateAvailableSlots,
   generateWhatsAppLink,
-  forgetCachedSalon
+  forgetCachedSalon,
+  getWorkingWindowMinutes,
+  isMinuteInWorkingWindow
 } from '../../js/utils.js';
 
 describe('1. escapeHtml XSS Prevention', () => {
@@ -302,5 +304,50 @@ describe('7. forgetCachedSalon Drops A Stale Salon Cache', () => {
   it('ignores a missing slug or storage', () => {
     assert.equal(forgetCachedSalon(makeStorage({}), ''), false);
     assert.equal(forgetCachedSalon(null, 'slug'), false);
+  });
+});
+
+describe('8. The working window is one rule for the whole app', () => {
+  it('pushes an overnight close past midnight', () => {
+    assert.deepEqual(
+      getWorkingWindowMinutes({ open: '20:00', close: '02:00', is_off: false }),
+      { open: 1200, close: 1560 },
+      '20:00-02:00 must read as 1200-1560, not 1200-120'
+    );
+    assert.deepEqual(
+      getWorkingWindowMinutes({ open: '11:00', close: '23:00', is_off: false }),
+      { open: 660, close: 1380 }
+    );
+    assert.deepEqual(
+      getWorkingWindowMinutes({ open: '11:00', close: '01:00', is_off: false }),
+      { open: 660, close: 1500 }
+    );
+  });
+
+  it('treats a day with no hours as no window, not a 25-hour day', () => {
+    assert.equal(getWorkingWindowMinutes({ open: '11:00', close: '11:00', is_off: false }), null);
+    assert.equal(getWorkingWindowMinutes({ open: '11:00', close: '23:00', is_off: true }), null);
+    assert.equal(getWorkingWindowMinutes({ open: '', close: '23:00', is_off: false }), null);
+    assert.equal(getWorkingWindowMinutes({ open: '11:00', close: 'oops', is_off: false }), null);
+    assert.equal(getWorkingWindowMinutes(null), null);
+  });
+
+  it('reads 00:30 as inside 20:00-02:00 and 03:00 as outside it', () => {
+    const overnight = getWorkingWindowMinutes({ open: '20:00', close: '02:00', is_off: false });
+    assert.equal(isMinuteInWorkingWindow(overnight, 20 * 60), true, 'exactly at opening is inside');
+    assert.equal(isMinuteInWorkingWindow(overnight, 23 * 60 + 59), true);
+    assert.equal(isMinuteInWorkingWindow(overnight, 30), true, '00:30 is inside an overnight shift');
+    assert.equal(isMinuteInWorkingWindow(overnight, 119), true, '01:59 is inside');
+    assert.equal(isMinuteInWorkingWindow(overnight, 120), false, 'exactly at closing is outside');
+    assert.equal(isMinuteInWorkingWindow(overnight, 180), false, '03:00 is outside');
+    assert.equal(isMinuteInWorkingWindow(overnight, 12 * 60), false, 'noon is outside');
+    assert.equal(isMinuteInWorkingWindow(null, 30), false);
+  });
+
+  it('leaves the normal-day answer alone', () => {
+    const day = getWorkingWindowMinutes({ open: '11:00', close: '23:00', is_off: false });
+    assert.equal(isMinuteInWorkingWindow(day, 11 * 60), true);
+    assert.equal(isMinuteInWorkingWindow(day, 10 * 60 + 59), false);
+    assert.equal(isMinuteInWorkingWindow(day, 23 * 60), false);
   });
 });
