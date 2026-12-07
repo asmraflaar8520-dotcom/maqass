@@ -12,6 +12,7 @@ import {
   formatTime12H,
   getEgyptLocalDate, 
   getEgyptLocalTimeMinutes,
+  getWorkingDaySchedule,
   validateWorkingHours
 } from './utils.js';
 
@@ -218,13 +219,31 @@ export async function getSalonSettings(identifier = null) {
     return null;
   }
 
+  // A link can arrive mangled: a quote, a comma, a stray <, or nothing but
+  // spaces. None of that can be a salon, so it is answered here as "wrong link"
+  // and never sent to the database. Sent as-is, the quote used to die at the
+  // edge with HTTP 403 and the page told the customer to check their internet
+  // (REVIEW.md — D1). Slugs are matched case-insensitively (?s=MAIN finds main).
+  const rawIdentifier = String(identifier).trim();
+  if (!rawIdentifier) {
+    return null;
+  }
+
+  const normalized = rawIdentifier.toLowerCase();
+  const looksLikeUuid = /^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$/.test(normalized);
+  const looksLikeSlug = /^[a-z0-9][a-z0-9_-]{0,62}$/.test(normalized);
+
+  if (!looksLikeUuid && !looksLikeSlug) {
+    return null;
+  }
+
   try {
     let q = getDb().from('salons').select('*');
 
-    if (identifier.length === 36 && identifier.includes('-')) {
-      q = q.eq('id', identifier);
+    if (looksLikeUuid) {
+      q = q.eq('id', normalized);
     } else {
-      q = q.eq('slug', identifier.trim());
+      q = q.eq('slug', normalized);
     }
 
     const { data, error } = await q.maybeSingle();
@@ -1332,6 +1351,7 @@ async function handleNoShowBlacklist(rawPhone, salonId) {
  */
 export async function addWalkInAppointment(serviceId, force = false, salonId = null, barberId = null) {
   const targetSalonId = salonId || localStorage.getItem(CONFIG.STORAGE_KEYS.CURRENT_SALON_ID);
+  let salonRow = null;
 
   // Hard Killswitch: verify salon is not suspended
   if (isDemoMode()) {
@@ -1345,9 +1365,11 @@ export async function addWalkInAppointment(serviceId, force = false, salonId = n
   } else if (targetSalonId) {
     const { data: salonCheck } = await getDb()
       .from('salons')
-      .select('is_suspended, suspended_reason')
+      .select('is_suspended, suspended_reason, working_hours')
       .eq('id', targetSalonId)
       .maybeSingle();
+
+    salonRow = salonCheck || null;
 
     if (salonCheck?.is_suspended) {
       throw new BookingError(
@@ -1362,6 +1384,30 @@ export async function addWalkInAppointment(serviceId, force = false, salonId = n
   const todayEgypt = getEgyptLocalDate();
   const currentMins = getEgyptLocalTimeMinutes();
   let slotStart = Math.ceil(currentMins / 5) * 5;
+
+  // A walk-in only exists while the salon is open. Without this the chair was
+  // locked at any hour of the day: before opening, after closing, and on a day
+  // the salon is off, and the queue then showed "on the chair now" at 00:10
+  // for a salon that opens at 11:00.
+  const daySchedule = salonRow ? getWorkingDaySchedule(salonRow.working_hours, todayEgypt) : null;
+  const openMins = daySchedule ? timeToMinutes(daySchedule.open) : 0;
+  const closeMins = daySchedule ? Math.min(timeToMinutes(daySchedule.close) || 1440, 1440) : 1440;
+
+  if (daySchedule) {
+    if (daySchedule.is_off) {
+      throw new BookingError(
+        `الصالون في عطلة اليوم (${daySchedule.day_ar})، مفيش زبائن مباشرين.`,
+        'SALON_CLOSED'
+      );
+    }
+
+    if (currentMins < openMins || currentMins >= closeMins) {
+      throw new BookingError(
+        `الصالون مقفول دلوقتي، مواعيد العمل اليوم من ${formatTime12H(daySchedule.open)} لـ ${formatTime12H(daySchedule.close)}.`,
+        'SALON_CLOSED'
+      );
+    }
+  }
 
   let service = null;
   if (isDemoMode()) {
@@ -1423,9 +1469,10 @@ export async function addWalkInAppointment(serviceId, force = false, salonId = n
     }
   }
 
-  // Find first collision-free slot
+  // Find first collision-free slot that also ends before the salon closes
   let foundSlot = null;
-  for (let testStart = slotStart; testStart + duration <= 1439; testStart += 5) {
+  const slotLimit = daySchedule ? closeMins : 1439;
+  for (let testStart = slotStart; testStart + duration <= slotLimit; testStart += 5) {
     const testEnd = testStart + duration;
     const collides = activeIntervals.some(b => testStart < b.end && testEnd > b.start);
     if (!collides) {
@@ -1438,6 +1485,12 @@ export async function addWalkInAppointment(serviceId, force = false, salonId = n
   }
 
   if (!foundSlot) {
+    if (daySchedule) {
+      throw new BookingError(
+        `مفيش خانة شاغرة قبل إغلاق الصالون الساعة ${formatTime12H(daySchedule.close)} تكفي خدمة مدتها ${duration} دقيقة.`,
+        'NO_SLOT_BEFORE_CLOSE'
+      );
+    }
     throw new BookingError(`لا توجد خانة شاغرة اليوم تكفي خدمة مدتها ${duration} دقيقة دون تعارض.`);
   }
 

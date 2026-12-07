@@ -205,6 +205,32 @@ export function validateWorkingHours(workingHours = {}) {
   return { ok: true, message: '' };
 }
 
+/** Arabic weekday names, indexed like Date#getDay (0 = Sunday). */
+const ARABIC_WEEKDAYS = ['الأحد', 'الإثنين', 'الثلاثاء', 'الأربعاء', 'الخميس', 'الجمعة', 'السبت'];
+
+/**
+ * Reads one date's schedule out of a salon's working_hours map, the same way
+ * the customer page reads it: keyed by Date#getDay (0 = Sunday).
+ * A salon that never saved hours falls back to the 11:00-23:00 shift, which is
+ * what the customer page has always shown for it.
+ * @param {Object} workingHours - salon.working_hours
+ * @param {string} dateStr - YYYY-MM-DD in Africa/Cairo
+ * @returns {{open: string, close: string, is_off: boolean, day_ar: string, day_index: number}}
+ */
+export function getWorkingDaySchedule(workingHours = {}, dateStr) {
+  const dateObj = new Date(`${dateStr}T00:00:00`);
+  const dayIndex = Number.isNaN(dateObj.getTime()) ? new Date().getDay() : dateObj.getDay();
+  const day = (workingHours || {})[String(dayIndex)] || {};
+
+  return {
+    open: day.open || '11:00',
+    close: day.close || '23:00',
+    is_off: Boolean(day.is_off),
+    day_ar: day.day_ar || ARABIC_WEEKDAYS[dayIndex] || '',
+    day_index: dayIndex
+  };
+}
+
 /**
  * Drops the cached copy of a salon (and its services) for one slug.
  * Used when the network answers "no such salon", so a browser that once

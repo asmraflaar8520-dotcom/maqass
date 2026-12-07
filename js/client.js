@@ -27,8 +27,10 @@ import {
 } from './utils.js';
 
 // Read URL parameter for salon slug (?s=SLUG or ?salon=SLUG)
+// Trimmed, so ?s= and ?s=%20 are the same "no salon in this link" case instead
+// of one redirecting to the dashboard and the other showing "not registered".
 const urlParams = new URLSearchParams(window.location.search);
-const currentSalonSlug = urlParams.get('s') || urlParams.get('salon') || '';
+const currentSalonSlug = (urlParams.get('s') || urlParams.get('salon') || '').trim();
 
 // Application State
 const state = {
